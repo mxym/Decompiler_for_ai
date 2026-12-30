@@ -189,6 +189,12 @@ enum class WinExtent : std::uint8_t { Open, Bounded, Assumed };
 struct WinFrameInputs {
     unsigned first,limit;
     std::array<unsigned,4+WinStackWidths{}.size()> offsets{};
+    // Only complete low words delivered on every incoming path.
+    // Excluded from context-independent entry facts.
+    std::array<std::uint32_t,WinStackWidths{}.size()> words{};
+    unsigned word_mask=0;
+    std::uint64_t frame_addresses=0;
+    bool object_bytes(int at,unsigned bytes) const;
 };
 WinExtent win64_stack_extent(const Image &,std::uint32_t target,unsigned slots,unsigned &work,
                              const WinFrameInputs &);

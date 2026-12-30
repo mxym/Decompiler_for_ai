@@ -1114,6 +1114,13 @@ def saved_above_arguments(exe, path):
                     ok = 0<=off<=20
                     assert ("sub_1000(" in row) == ok, (parts, straight, row)
                     assert ("if Win64 frames" in row) == (ok and len(parts)>1), row
+        # An apparently separate object can itself hold a pointer
+        # back into the disputed save. Its contents are not plain data.
+        aliased = B("488d442428 4889442430")+setup
+        row = case(nested=(head+B("488b01" if register else "498b02")+B("8b00")+end,),
+                   setup=aliased, straight=True)
+        assert "sub_1000(" not in row, row
+
 
     # Only a child borrows its caller's private area. A root-level
     # indirect tail, an inherited address, or an initialized local
@@ -1131,6 +1138,22 @@ def saved_above_arguments(exe, path):
     start = prefix+B("4883c428 ff25")
     arm = start+struct.pack("<i", 0x2200-0x1000-len(start)-4)
     assert "sub_1000(" not in case(nested=(arm,), callback="other")
+
+    # A method load, explicit null check and a restored child frame
+    # only qualify a conditional extent. A stale test, truncated load,
+    # untested arm, or root transfer must never authorize that boundary.
+    for get, cond, change, ok in (
+        ("488b4008", "4885c0 74", "", True),
+        ("8b4008", "4885c0 74", "", False),
+        ("488b4008", "85c0 74", "", False),
+        ("488b4008", "4885c0 75", "", False),
+        ("488b4008", "4885c0 74", "b000", False),
+        ("488b4009", "4885c0 74", "", False)):
+        exit_code = B(change+" 4883c428 ffe0")
+        child = pro+B("488b4110 "+get+" "+cond)+bytes([len(exit_code)])+exit_code+end
+        row = case(nested=(parent, child))
+        assert ("if Win64 frames" in row) == ok and ("sub_1000(" in row) == ok, (get, cond, change, row)
+        assert "sub_1000(" not in case(nested=(prefix+child[len(pro):],))
 
     # A disputed word follows argument five. Its full reload proves
     # a caller save only if the nested byte accesses stay in range.
@@ -1194,6 +1217,14 @@ def saved_above_arguments(exe, path):
     extent(B("c744244c00000000"), private, resume=reload, expected="conditional")
     for clobber in ("c744244d00000000", "c644245700", "48c744245000000000", "c70100000000"):
         extent(B(clobber), private, resume=reload)
+    # Reading a distinct word after the call does not reload the
+    # address. Move the read onto the spill, even partially, and the
+    # unclassified helper write must again prevent a bounded claim.
+    opaque = B("c70100000000")
+    extent(opaque, private, resume=B("8b442410"), expected="conditional")
+    extent(opaque, private, resume=B("4c8b542420 418b420c"))
+    extent(opaque, private, resume=B("48837c242000"))
+    extent(opaque, private, resume=B("8b44241f"))
     extent(B("90"), private, resume=B("4c8b542420 418b4215"))
     extent(B("90"), take, resume=B("4c8b1424 418b4214"))
     extent(B("48837c243000")+get+B("418b4314"), take, expected="conditional")

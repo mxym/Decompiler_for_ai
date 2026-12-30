@@ -3156,12 +3156,18 @@ bool confirm_stack_peer(const Image &image,const FunctionCFG &cfg,U32 pc,
     return true;
 }
 
+bool WinFrameInputs::object_bytes(int at,unsigned bytes) const {
+    return !(frame_addresses&frame_words(at,bytes*8));
+}
+
 struct WinStackCalls::Index {
     StackCallCache local;
     const StackCallCache *snapshot=&local;
     std::vector<SubmissionWrite> writes;
     ImportedSites imports;
     unsigned work=16384,extra_work=8192,stack_peers=12;
+    static constexpr unsigned nested_cost=15*win64_read_limit;
+    unsigned frame_work=0;
     unsigned buffer_work=4096,address_work=2048;
     unsigned register_work=24576,register_peers=16,forward_work=12288,path_work=6144;
     unsigned table_work=16*win64_read_limit;
@@ -3191,6 +3197,9 @@ struct WinStackCalls::Index {
         path_work+=32*count;
         work+=inspection*stack;
         extra_work+=2*inspection*stack;
+        // Nested frame checks must not spend a later site's ordinary
+        // proof budget. Charge them separately, once per submission.
+        frame_work=nested_cost*std::min(stack,UINT_MAX/nested_cost);
         buffer_work+=32*stack;
         address_work+=64*stack;
         stack_peers+=stack;
@@ -3956,12 +3965,16 @@ struct WinStackCalls::Index {
     // A new physical annotation also needs the actual writer on every
     // edge. Unresolved stores cannot serve as a disjointness witness.
     BraunSSA::Sources slot_writers(const Image &image,const FunctionCFG &cfg,U32 entry,unsigned at,
-                                   unsigned index,unsigned bits,unsigned &budget) const {
+                                   unsigned index,unsigned bits,unsigned &budget,U32 reentry=0) const {
         if (!cfg.partition_valid || cfg.instructions.size()!=writes.size() || at>=writes.size())
             return {{},false,true};
         return MemorySSA(cfg,entry,at,budget,{first+8*index,bits},[&](unsigned i) {
             const auto &f=cfg.instructions[i];
             const auto op=cfg.micro_ir().read(image,f.ip,f.length);
+            // A backedge through this very call is discharged only
+            // if the extent proof below also protects the reload cell.
+            if (reentry && f.ip==reentry && f.flow==Flow::Call && !f.interrupt &&
+                f.target!=UINT32_MAX && !f.no_return) return MemoryDef{};
             if (!op || f.interrupt || f.flow==Flow::Call || micro::opaque(*op.ins) || op.gpr(4).written)
                 return MemoryDef::barrier();
             if (!op.memory().writes) return MemoryDef{};
@@ -3969,29 +3982,102 @@ struct WinStackCalls::Index {
         }).sources();
     }
 
-    WinExtent saved_extent(const Image &image,U32 target,const State &s,const WinStackUse &use,
-                           unsigned after,unsigned cap=win64_read_limit) {
+    // A loop can use a pointer saved before the first iteration.
+    // Prove a single LEA, store and reload. The backedge may cross
+    // only the call being verified. Raise the exclusion boundary past
+    // the spill so that preservation is inductive, not assumed.
+    int reload_object(const Image &image,const FunctionCode &code,U32 entry,U32 pc,
+                      unsigned id,WinFrameInputs &args) {
+        const auto &cfg=function_cfg(image,code);
+        if (!cfg.partition_valid || cfg.instructions.size()!=writes.size()) return unknown;
+        const auto at=cfg.index_at(pc);
+        if (at==FunctionCFG::absent) return unknown;
+        const auto source=[&](unsigned use,unsigned reg) {
+            const auto def=BraunSSA(cfg,entry,use,extra_work,image,
+                {SSARegister::Bank::Gpr,reg,UINT64_MAX}).sources();
+            return def.unresolved || def.from_entry || def.writers.size()!=1 ?
+                FunctionCFG::absent : def.writers.front();
+        };
+        const auto read=[&](unsigned i) {
+            if (i==FunctionCFG::absent || !extra_work) return MicroOp{};
+            --extra_work;
+            const auto &op=cfg.instructions[i];
+            return cfg.micro_ir().read(image,op.ip,op.length);
+        };
+        const auto stable=[&](unsigned def,unsigned use) {
+            if (def==FunctionCFG::absent || def>=use || cfg.owner[def]!=cfg.owner[use]) return false;
+            for (auto i=def+1;i<use;++i) {
+                const auto op=read(i);
+                if (!op || micro::opaque(*op.ins) || op.gpr(4).written || cfg.instructions[i].flow==Flow::Call)
+                    return false;
+            }
+            return true;
+        };
+        const auto load=source(at,id);
+        if (!stable(load,at)) return unknown;
+        const auto mov=read(load);
+        if (!mov || mov.ins->mnemonic!=ZYDIS_MNEMONIC_MOV ||
+            mov.operands[1].type!=ZYDIS_OPERAND_TYPE_MEMORY) return unknown;
+        const auto slot=mov.operands[1].mem.disp.value;
+        if (slot<args.first || slot+8>args.limit || (slot&7) ||
+            gpr_number(win64_rsp_copy(*mov.ins,mov.operands.data(),true,unsigned(slot)))!=int(id)) return unknown;
+        const auto saves=slot_writers(image,cfg,entry,load,unsigned(slot-first)/8,64,extra_work,pc);
+        if (saves.unresolved || saves.from_entry || saves.writers.size()!=1) return unknown;
+        const auto save=saves.writers.front();
+        const auto store=read(save);
+        if (!store) return unknown;
+        const int reg=gpr_number(win64_rsp_copy(*store.ins,store.operands.data(),false,unsigned(slot)));
+        if (reg<0 || reg==4) return unknown;
+        const auto form=source(save,reg);
+        if (!stable(form,save)) return unknown;
+        const auto lea=read(form);
+        if (!lea || lea.ins->mnemonic!=ZYDIS_MNEMONIC_LEA || lea.ins->address_width!=64 ||
+            lea.operands[0].size!=64 || lea.operands[1].mem.base!=ZYDIS_REGISTER_RSP ||
+            lea.operands[1].mem.index!=ZYDIS_REGISTER_NONE ||
+            (lea.ins->attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) return unknown;
+        const auto offset=lea.operands[1].mem.disp.value;
+        if (offset<slot+8 || offset>=args.limit) return unknown;
+        args.first=unsigned(slot)+8;
+        return int(offset);
+    }
+
+    WinExtent saved_extent(const Image &image,const FunctionCode &code,U32 entry,U32 pc,
+                           U32 target,const State &s,const WinStackUse &use,
+                           unsigned after,unsigned cap=win64_read_limit+nested_cost) {
         // A spill being reloaded by the caller says nothing about a
         // prior access through &local. Keep exact offsets in both banks.
         WinFrameInputs args{after,s.room};
+        args.frame_addresses=s.frame_spills;
         for (unsigned i=0;i<4u+use.count;++i) {
+            if (i>=4 && use.stack[i-4]==32) {
+                const auto &v=s.argument(i-4);
+                if (v.submitted(32) && v.literal>=32) {
+                    args.words[i-4]=U32(v.value);
+                    args.word_mask|=1u<<(i-4);
+                }
+            }
             if (i<4 ? (use.vectors&(1u<<i)) : (use.floating&(1u<<(i-4)))) continue;
-            const auto pos=i<4 ? s.address[bank[i]] : s.argument(i-4).pointer;
+            auto pos=i<4 ? s.address[bank[i]] : s.argument(i-4).pointer;
             if (pos==outside) continue;
             if (pos==unknown && (i<4 ? use.bits[i] : use.stack[i-4])<64) continue;
             if (pos==unknown && (i<4 ? !(s.frame_sources&(1u<<bank[i])) :
                 !(s.frame_spills&frame_words(int(first+8*(i-4)),64)))) continue;
+            if (pos==unknown && i<4) pos=reload_object(image,code,entry,pc,bank[i],args);
             if (pos<=0) return WinExtent::Open;
             args.offsets[i]=unsigned(pos);
         }
-        const auto allowance=std::min(extra_work,cap);
-        auto work=allowance;
-        const auto extent=win64_stack_extent(image,target,use.count,work,args);
-        extra_work-=allowance-work;
+        const auto basic=std::min({extra_work,cap,win64_read_limit});
+        const auto extra=basic==win64_read_limit ? std::min(frame_work,cap-basic) : 0;
+        auto remaining=basic+extra;
+        const auto extent=win64_stack_extent(image,target,use.count,remaining,args);
+        const auto charged=basic+extra-remaining;
+        extra_work-=std::min(charged,basic);
+        if (charged>basic) frame_work-=charged-basic;
+        if (args.first!=after && extent==WinExtent::Bounded) return WinExtent::Assumed;
         return extent;
     }
 
-    bool confirmed_saves(const Image &image,const FunctionCode &code,U32 pc,U32 target,const State &s,
+    bool confirmed_saves(const Image &image,const FunctionCode &code,U32 entry,U32 pc,U32 target,const State &s,
                          const WinStackUse &use,U32 earliest,WinExtent &extent) {
         if (s.frame_unknown) return false;
         U64 mask=0;
@@ -4016,7 +4102,7 @@ struct WinStackCalls::Index {
         AbiBudget cost{cap};
         const bool reloaded=retained_slots(image,code,pc,mask,cost);
         extra_work-=cap-cost.remaining;
-        if (reloaded) extent=saved_extent(image,target,s,use,8*unsigned(std::bit_width(mask)),cost.remaining);
+        if (reloaded) extent=saved_extent(image,code,entry,pc,target,s,use,8*unsigned(std::bit_width(mask)),cost.remaining);
         return reloaded;
     }
 
@@ -4081,7 +4167,7 @@ struct WinStackCalls::Index {
         if (!proof.match_inputs(s,layout) || !proof.prepared(s) || proof.holes || proof.missing ||
             proof.stale_bank || proof.shifted || proof.open_tail) return false;
         auto extent=WinExtent::Open;
-        if (!split && !confirmed_saves(image,code,pc,target,s,use,earliest,extent)) return false;
+        if (!split && !confirmed_saves(image,code,entry,pc,target,s,use,earliest,extent)) return false;
         // A separate frame object has no earlier argument-sized
         // writer. Its boundary proof makes no post-call reload claim.
         const bool open=!object && extent==WinExtent::Open;
@@ -4542,7 +4628,7 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
     // An immediate reload into the original register shows a caller
     // save. It cannot limit what a nested helper reads before return.
     if (binding.restores_next && !use.physical && !use.declared) {
-        const auto extent=index->saved_extent(image,target,s,use,first+8*(use.count+1));
+        const auto extent=index->saved_extent(image,code,entry,pc,target,s,use,first+8*(use.count+1));
         use.physical=extent==WinExtent::Open;
         binding.assumed_frame=!use.physical && (extent==WinExtent::Assumed || (audit && audit->escaped));
     }

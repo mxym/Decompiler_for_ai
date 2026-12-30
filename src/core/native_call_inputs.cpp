@@ -7299,13 +7299,14 @@ bool AbiBody::callback_cell(const Image &image,FlowRange owner,U32 ip,const Ins 
     return initial && (*initial<owner.start || *initial>=owner.end);
 }
 
-bool AbiBody::ordinary(const Image &image,bool check_indirect_exits) const {
+bool AbiBody::ordinary(const Image &image,bool check_indirect_exits,bool check_tables) const {
     if (!graph || resume || malformed || truncated || apx || !partial.empty() || !call_entries.empty() ||
-        !switches.empty() || !jumps.empty() || switch_limited ||
+        (!check_tables && !switches.empty()) || !jumps.empty() || switch_limited ||
         (!check_indirect_exits && std::ranges::any_of(ops,[](const auto &op){return op.flow==Flow::IndirectJump;})) ||
         std::ranges::any_of(graph->blocks,[&](const auto &b){
             return b.exit==FunctionCFG::Exit::Unresolved && (!check_indirect_exits ||
-                b.last>=graph->instructions.size() || graph->instructions[b.last].flow!=Flow::IndirectJump);
+                b.last>=graph->instructions.size() || (graph->instructions[b.last].flow!=Flow::IndirectJump &&
+                !(check_tables && graph->instructions[b.last].flow==Flow::Conditional)));
         }))
         return false;
     const auto piece=image.runtime_piece(range.start);
