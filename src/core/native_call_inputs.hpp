@@ -159,6 +159,8 @@ struct CallInputs {
     // An ordinary four-position Win64 layout cannot describe a live
     // read of XMM4 or XMM5. Do not retry with a shorter physical prefix.
     bool unsupported_vectors=false;
+    // A callee may write these bytes before their only apparent entry read.
+    bool stack_conflict=false;
     // Bits 0 and 1 record XMM4 and XMM5 stores into the matching,
     // already consumed argument slots. These are visible side effects.
     std::uint8_t reused_slot_vectors=0;

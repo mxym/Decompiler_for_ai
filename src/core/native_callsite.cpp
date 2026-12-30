@@ -4164,7 +4164,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                 if (!input.resolved || (setup && !input.count)) continue;
             }
         }
-        if (input.unsupported_vectors) continue;
+        if (input.unsupported_vectors || input.stack_conflict) continue;
         const auto reused_vectors=input.reused_slot_vectors;
         if (!sites && !reused) {
             const bool local=window_inputs && ((trial_work && (input.trial || input.stack_use)) || (other_budget && input.resolved &&

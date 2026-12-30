@@ -832,6 +832,37 @@ struct InputProbe {
     bool supplies_rax=false;
     bool scalar_import=false;
     bool header_parameters=false;
+    // A relative may-write interval per incoming Win64 GPR. Only use
+    // it to reject a read. An absent interval proves nothing.
+    struct Span {
+        int first=INT_MAX,last=INT_MIN;
+        std::uint64_t bytes=0;
+        void include(Span other) {
+            if (other.first>=other.last) return;
+            const int start=std::min(first,other.first);
+            last=std::max(last,other.last);
+            // Keep disjoint holes whenever a byte bitmap suffices.
+            if (last-start<=64)
+                bytes=(bytes ? bytes<<(first-start) : 0)|(other.bytes<<(other.first-start));
+            first=start;
+        }
+        StackMask incoming(int base) const {
+            if (first>=last) return {};
+            const auto offset=first+base-40;
+            const auto lo=std::max(0,offset);
+            const auto hi=std::min(stack_span,last+base-40);
+            if (lo>=hi) return {};
+            if (last-first<=64) {
+                if (offset<=0) return {bytes>>(-offset)};
+                if (offset>=64) return {0,bytes<<(offset-64)};
+                return {bytes<<offset,bytes>>(64-offset)};
+            }
+            if (hi-lo<=64) return StackMask::bytes(lo,hi-lo);
+            return StackMask::bytes(lo,64)|StackMask::bytes(lo+64,hi-lo-64);
+        }
+    };
+    std::array<Span,AbiDescriptor::win.size()> writes{};
+    unsigned first_load=0;
 };
 
 // Called only after runtime_inputs established both provider and symbol.
@@ -1212,7 +1243,7 @@ struct InputTransfer : InputConclusion {
         unsigned saved_count=0;
         // Incoming stack bytes that this path has replaced. Stack
         // arguments can become temporary storage after their last use.
-        StackMask replaced=0;
+        StackMask replaced=0,posted=0;
         std::uint32_t home=0;
         std::uint32_t home_origins=0;
         std::uint32_t home_exposed=0;
@@ -1224,7 +1255,7 @@ struct InputTransfer : InputConclusion {
         unsigned char replaced_homes=0;
         unsigned char scratch=0;
         bool frame_escaped=false;
-        bool after_self_call=false;
+        bool after_self_call=false,external_effect=false;
         bool unknown_direction=false;
         bool exceptional=false;
         // A run-time allocation only lowers SP. The offset for each
@@ -1472,6 +1503,9 @@ struct InputTransfer : InputConclusion {
     }
 
     bool frame_only=true,first_cell_only=false;
+    decltype(InputProbe::writes) writes{};
+    StackMask touched;
+    unsigned first_load=0;
 
     static unsigned homed_arguments(const State &s) {
         unsigned inputs=0;
@@ -2196,6 +2230,15 @@ struct InputTransfer : InputConclusion {
         });
     }
 
+    // A scalar reload, a forwarded vector and a restored tail all
+    // observe the same entry bytes. A potentially overwritten read
+    // cannot establish a width unless a clean read also covers it.
+    void observe_entry(const State &s,StackMask mask) {
+        const auto live=mask&~s.replaced;
+        if (live&s.posted) touched|=live;
+        else stack_bytes|=live;
+    }
+
     FrameIndices frame_indices;
     bool memory(State &s,U32 ip,const Operand &op,unsigned width,bool address,const Spill *stored=nullptr,HomeMove *move=nullptr,
                 bool atomic=false,bool scalar_access=false,std::uint64_t index_limit=UINT64_MAX,
@@ -2216,11 +2259,17 @@ struct InputTransfer : InputConclusion {
                 const auto via=pointer_origins(s,reg)|pointer_origins(s,gpr_number(op.mem.index));
                 prior_contents|=via&~(s.stored|s.forwarded_stores);
             }
-            if (depth==1 && !address && width==64 && reg>=0 && arrivals.rows.size()==1 &&
+            if (depth==1 && !address && width==64 && reg>=0 &&
                 (op.actions&ZYDIS_OPERAND_ACTION_READ) && op.mem.segment!=ZYDIS_REGISTER_FS &&
-                op.mem.segment!=ZYDIS_REGISTER_GS && s.values[reg].origin==reg+1 &&
-                s.values[reg].bytes==255) entry_deref|=1u<<reg;
+                op.mem.segment!=ZYDIS_REGISTER_GS && s.values[reg].origin==reg+1 && s.values[reg].bytes==255) {
+                if (arrivals.rows.size()==1) entry_deref|=1u<<reg;
+                // A helper can consume the entire input cell before
+                // writing a result through that same pointer.
+                if (!unix_abi && !s.external_effect && op.size==64 && op.actions==ZYDIS_OPERAND_ACTION_READ &&
+                    op.mem.index==ZYDIS_REGISTER_NONE && !op.mem.disp.value) first_load|=1u<<reg;
+            }
             if (!address && (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                if (depth==1 && !unix_abi) s.external_effect=true;
                 frame_only=false;
                 if (first_cell_only && (op.mem.base!=ZYDIS_REGISTER_RCX || op.mem.index!=ZYDIS_REGISTER_NONE ||
                     op.mem.disp.value || width!=64 || op.size!=64 || atomic ||
@@ -2232,6 +2281,14 @@ struct InputTransfer : InputConclusion {
                 const auto value=s.values[reg];
                 const auto direct=value.origin && value.bytes==255 ? 1u<<(value.origin-1) : 0;
                 const auto observed=pointer_origins(s,reg);
+                if (depth && !unix_abi && (direct&initial_args) && width==64 &&
+                    op.mem.index==ZYDIS_REGISTER_NONE && op.mem.segment!=ZYDIS_REGISTER_FS &&
+                    op.mem.segment!=ZYDIS_REGISTER_GS && op.size && !(op.size%8) &&
+                    op.mem.disp.value>=-int(stack_limit) && op.mem.disp.value<=int(stack_limit)+stack_span) {
+                    const auto at=int(op.mem.disp.value);
+                    const auto mask=fixed_width::low(std::min(64u,op.size/8u));
+                    writes[win64_abi.ordinal(value.origin-1)].include({at,at+op.size/8,mask});
+                }
                 // An atomic read-modify-write consumes existing storage.
                 // Keep it for direct return aliases, but the update alone
                 // cannot establish construction of an unseen return object.
@@ -2315,7 +2372,7 @@ struct InputTransfer : InputConclusion {
             op.actions==ZYDIS_OPERAND_ACTION_READ) {
             const auto mask=StackMask::bytes(at-40,op.size/8);
             if (!(s.replaced&mask) && forwards_slots(s,block,op.size)) {
-                stack_bytes|=mask;
+                observe_entry(s,mask);
                 return true;
             }
         }
@@ -2351,7 +2408,7 @@ struct InputTransfer : InputConclusion {
                 op.actions==ZYDIS_OPERAND_ACTION_WRITE)) {
             const auto mask=StackMask::bytes(at-40,op.size/8);
             if ((op.actions&ZYDIS_OPERAND_ACTION_READ) && (mask&~s.replaced)) {
-                stack_bytes|=mask&~s.replaced;
+                observe_entry(s,mask);
                 if (!extended && !layout)
                     stack_scalars.address(static_cast<unsigned>((at-40)/8),op.size,!(at%8) && !(mask&s.replaced));
             }
@@ -3735,6 +3792,7 @@ struct InputTransfer : InputConclusion {
     }
     bool transfer(State &s,const Ins &ins,const Operand *ops,bool tail,Continuation *next=nullptr,unsigned reloaded=0) {
         tail_transfer|=tail;
+        if (depth==1 && !unix_abi) s.external_effect=true;
         first_cell_only=false;
         const auto &dest=ops[0];
         if (s.scratch) {
@@ -3819,11 +3877,27 @@ struct InputTransfer : InputConclusion {
         if (!depth) deferred_stop|=child.deferred_stop;
         bool passes_frame=false,passes_home=false;
         if (!unix_abi) {
-            for (auto reg:slots) {
+            for (unsigned i=0;i<win.size();++i) {
+                const auto reg=win[i];
                 const auto address=s.stack[reg];
-                if (address==no_stack) continue;
+                if (address==no_stack) {
+                    // A complete copy keeps the same byte coordinates
+                    // through a direct CALL or a frame-restored tail.
+                    const auto v=s.values[reg];
+                    if (depth && v.bytes==255 && v.origin && (initial_args&(1u<<(v.origin-1))))
+                        writes[win64_abi.ordinal(v.origin-1)].include(child.writes[i]);
+                    continue;
+                }
                 passes_frame=true;
                 passes_home|=address>=8;
+                if (!depth && !layout && !extended && !s.bounded(reg)) {
+                    auto changed=child.writes[i].incoming(address);
+                    // Only the first incoming slot can be handed off
+                    // directly. A read cannot cancel a previous write.
+                    if (address==40 && (child.first_load&(1u<<reg)))
+                        changed=changed&~StackMask::bytes(0,8);
+                    s.posted|=changed;
+                }
             }
         }
         if (!depth && tail && !unix_abi && !layout && !extended) {
@@ -3860,7 +3934,10 @@ struct InputTransfer : InputConclusion {
                 }
                 stack_overwrite|=!unchanged;
                 inherited_stack=true;
-                if (!replaced) stack_bytes|=child.stack_bytes;
+                if (!replaced) {
+                    if (depth) stack_bytes|=child.stack_bytes;
+                    else observe_entry(s,child.stack_bytes);
+                }
             } else if (tail || (child.stack_bytes&~s.outgoing)) {
                 input_conflict=true;
                 return false;
@@ -5462,7 +5539,15 @@ struct InputTransfer : InputConclusion {
     }
 
     InputProbe run() {
-        if (project()) return conclude();
+        if (project()) {
+            auto result=conclude();
+            if (depth && !unix_abi) {
+                result.writes=writes;
+                result.first_load=first_load;
+            }
+            if (!depth && (touched&~stack_bytes)) return {CallInputs{.stack_conflict=true}};
+            return result;
+        }
         if (!depth && budget.guarded) budget.guarded->reset();
         inconsistent_decode=true;
         return {};
@@ -6229,6 +6314,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     InputTransfer probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
                 inferred_leaf,shared,possible_handler);
     auto result=probe.run();
+    if (result.inputs.stack_conflict) return result;
     if (probe.unsupported_vectors) return {CallInputs{.unsupported_vectors=true}};
     if (probe.reused_slot_vectors) {
         if (!probe.verify_reuse(result.inputs)) return {CallInputs{.unsupported_vectors=true}};
@@ -6393,6 +6479,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         retry->refine=true;
         retry->remaining=InputTransfer::refined_steps;
         const auto more=retry->run();
+        if (more.inputs.stack_conflict) return more;
         if (more.inputs.resolved && !more.inputs.bounded_body && !retry->uncertain_flow &&
             !retry->input_conflict && !retry->unknown_jump && !local.cycles &&
             more.inputs.count==result.inputs.count && more.inputs.bits==result.inputs.bits &&
@@ -6435,6 +6522,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             retry->refine=true;
             retry->remaining=InputTransfer::refined_steps;
             const auto more=retry->run();
+            if (more.inputs.stack_conflict) return more;
             if (retry->cleanup_unwinds && (retry->input_conflict || retry->inconsistent_decode ||
                 retry->uncertain_flow || retry->unknown_jump || retry->open_tail || more.inputs.trial!=result.inputs.trial))
                 result.inputs.trial={};
@@ -6555,6 +6643,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             image.readonly_section(target,extent,true);
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
+        if (more.inputs.stack_conflict) return more;
         if (piece && piece->win64_unwind && piece->entry_end==piece->end && !result.inputs.resolved &&
             !result.inputs.trial && !result.inputs.encoded && !result.inputs.caller_trial)
             extended->revise_context(budget,!extra.cycles);
@@ -7049,7 +7138,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
     const auto initial=inspect(image,target,budget,0,nullptr,&forward);
     auto result=initial.inputs;
     remaining-=budget.spent();
-    if (result.unsupported_vectors) return publish(result);
+    if (result.unsupported_vectors || result.stack_conflict) return publish(result);
     // Never change an already supported layout to make room for another
     // path. Require the retry to keep every observed slot and width.
     const bool child_stop=initial.deferred_stop && !budget.repeated && !initial.stack_bytes && !result.trial &&
@@ -7066,6 +7155,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
         const auto candidate=inspect(image,target,retry,0);
         remaining-=retry.spent();
         const auto &more=candidate.inputs;
+        if (more.stack_conflict) return publish(more);
         if (budget.context && retry.context)
             budget.include(retry.context,retry.context_floating,!retry.cycles);
         if (budget.stack_use || retry.stack_use)

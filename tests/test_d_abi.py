@@ -734,6 +734,12 @@ def compared_relay(exe, path):
     assert rows([b, a, peer])[:2] == [True, False]
     assert rows([peer, peer, a])[-1]
     assert rows([a, peer, peer])[0]
+    # Read, increment, write back through the pointer. Only the first
+    # load sees the original whole slot. A late or narrow read cannot
+    # establish the same evidence independently of the store.
+    assert rows([a, peer, peer], helper="498b00 4883c001 498900")[0]
+    assert not rows([a, peer, peer], helper="418b00 498908")[0]
+    assert not rows([a, peer, peer], helper="41c6400741 498b00")[0]
     assert not rows([a, peer], earlier=a)[0]
     assert not rows([a, peer, peer], earlier=peer+B("48897c2428"))[0]
 
@@ -1738,7 +1744,60 @@ def peer_setup_limits(exe, path):
         assert ("sub_1000(" in row) == (n == 6), (n, row)
 
 
+def passed_cell(exe, path):
+    # The helper receives an address inside the new frame. Depending on
+    # the caller it can touch exactly the first or last byte of the fifth
+    # input. Preserve the independent site posting the adjacent address.
+    start, unwind, end = FRAME
+    bare = "01000000"
+    for kind in ("byte", "end", "cross", "copy", "fourth", "tail", "nested", "twice", "gap", "prior"):
+        code = {"byte": "c6415041", "end": "c6415341", "cross": "66c7414f4141",
+                "copy": "4889ca c7425041000000", "fourth": "4c89c9 48c7415000000000",
+                "gap": "c6414f41 c6415441"}.get(kind, "c7415041000000")
+        parts = [B(code+" 31c0 c3")]
+        target = 0x1000
+        frames = [bare]
+        if kind in ("tail", "nested"):
+            target = 0x1010
+            if kind == "tail":
+                parts.append(direct(0xe9, target, 0x1000))
+                frames.append(bare)
+            else:
+                parts.append(start+direct(0xe8, target+len(start), 0x1000)+end)
+                frames.append(unwind)
+        sites = []
+        for offset in (37, 32):
+            pc = 0x1000 + sum((len(p)+15)&~15 for p in parts)
+            head = start+B("8b01 03c2 4401c0 4401c8")
+            if kind == "prior":
+                head += B("03442470 89442438")
+            if kind == "twice":
+                head += B("488d4c2425")
+                head += direct(0xe8, pc+len(head), target)
+            head += B("4c8d4c24" if kind == "fourth" else "488d4c24")+bytes([offset])
+            parts.append(head+direct(0xe8, pc+len(head), target)+B("03442470")+end)
+            site = pc+((len(parts[-1])+15)&~15)+len(start+FIFTH+REGS)
+            sites.append(site)
+            parts.append(start+FIFTH+REGS+direct(0xe8, site, pc)+end)
+        data, entries = program(parts+[B("31c0 c3")])
+        struct.pack_into("<I", data, 0x98+16, entries[-1])
+        append_unwind(data, frames+[unwind]*4+[bare])
+        path.write_bytes(data)
+        for step in (1, -1):
+            mode = "--session-compact" if step == 1 else "--session"
+            cmds = [f"explain call:rva:{ip:x} 1" for ip in sites[::step]]
+            rows = list(map(text, run(exe, path, cmds+cmds[::-1], mode=mode)))
+            assert rows == rows[::-1], rows
+            clear, hit = rows[:2][::step]
+            assert clear.startswith("sub_") and clear.endswith("mem32[rsp+32]=7)"), (kind, clear)
+            if kind in ("prior", "gap"):
+                assert hit.startswith("sub_") and hit.endswith("mem32[rsp+32]=7)"), (kind, hit)
+            else:
+                assert hit.startswith("call +") and "sub_" not in hit, (kind, hit)
+
+
 def recursive_entry(exe, path):
+    passed_cell(exe, path)
     setup = FIFTH + REGS
     passed = B("8b442470 89442420")
     start, unwind, end = FRAME
