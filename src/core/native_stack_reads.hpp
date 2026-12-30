@@ -192,6 +192,9 @@ struct WinFrameInputs {
 };
 WinExtent win64_stack_extent(const Image &,std::uint32_t target,unsigned slots,unsigned &work,
                              const WinFrameInputs &);
+struct FunctionCFG;
+unsigned win64_format_read(const Image &,std::uint32_t target,unsigned slot,const FunctionCFG &,
+                           std::uint32_t entry,std::uint32_t site,unsigned &work);
 WinEntryReads win64_unframed_return(const Image &,std::uint32_t target,unsigned &work);
 // Resolve only direct forwarding edges needed by a register-only
 // question. The original cache never contains transitive evidence.

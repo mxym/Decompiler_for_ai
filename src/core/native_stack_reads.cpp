@@ -18,6 +18,8 @@
 #include "native_local.hpp"
 #include "native_noreturn.hpp"
 #include "native_pe_runtime.hpp"
+#include "native_register_ssa.hpp"
+#include "native_xref_decode.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -774,6 +776,54 @@ struct EntryCheck {
         unsigned current=0;
         bool conditional=false;
         int caller_first=0,caller_end=0;
+        // The va_list and format are separate facts. Do not publish
+        // a call-specific string or width as part of a function summary.
+        struct List {
+            unsigned slot;
+            Byte format=0;
+            bool wide=false;
+            bool submitted(const Entry &s,std::string_view linkage,unsigned &work) {
+                const auto split=linkage.find('!');
+                const int home=int(8+8*slot);
+                if (split==linkage.npos || !s.initialized_home(home) ||
+                    s.saved[slot].full!=(1u<<slot)) return false;
+                const auto module=linkage.substr(0,split),symbol=linkage.substr(split+1);
+                const bool ucrt=pe_module_is(module,"ucrtbase.dll") || pe_module_is(module,"ucrtbased.dll") ||
+                    pe_module_is(module,"api-ms-win-crt-stdio-l1-1-0.dll");
+                if (!ucrt && !pe_module_is(module,"msvcrt.dll")) return false;
+                // One-based declaration positions in the CRT headers.
+                unsigned spec=0,args=0;
+                if (symbol=="vprintf" || symbol=="vwprintf") {spec=1;args=2;}
+                else if (symbol=="vfprintf" || symbol=="vfwprintf" || symbol=="vsprintf") {spec=2;args=3;}
+                else if (symbol=="vsnprintf" || symbol=="_vsnprintf" || symbol=="_vsnwprintf" ||
+                         symbol=="vsprintf_s" || symbol=="vswprintf_s") {spec=3;args=4;}
+                else if (ucrt && (symbol=="__stdio_common_vfprintf" || symbol=="__stdio_common_vfprintf_s" ||
+                                  symbol=="__stdio_common_vfwprintf" || symbol=="__stdio_common_vfwprintf_s")) {
+                    spec=3;args=5;
+                } else if (ucrt && (symbol=="__stdio_common_vsprintf" || symbol=="__stdio_common_vsprintf_s" ||
+                                    symbol=="__stdio_common_vswprintf" || symbol=="__stdio_common_vswprintf_s")) {
+                    spec=4;args=6;
+                } else return false;
+                if (args<=4) {
+                    if (s.relative[EntryReads::win[args-1]]!=home) return false;
+                } else {
+                    const int address=s.relative[4]+int(win64_abi.caller_stack(args-5));
+                    if (address+8>0) return false;
+                    bool found=false;
+                    for (const auto &[at,value]:s.pointers) {
+                        if (!work) return false;
+                        --work;
+                        if (at==address && value==home) {found=true;break;}
+                    }
+                    if (!found) return false;
+                }
+                const auto input=s.copies[EntryReads::win[spec-1]].full;
+                if (!std::has_single_bit(input) || unsigned(std::countr_zero(input))>=slot) return false;
+                format=input;
+                wide=symbol.find('w')!=symbol.npos;
+                return true;
+            }
+        } *list=nullptr;
         Window &active() { return pending[current]; }
         unsigned inherited() const { return current ? pending[pending[current].parent].observed : 0; }
 
@@ -1686,6 +1736,10 @@ struct EntryFlow {
                         auto moved=s.copies[copy];
                         moved.kill(255u^covered);
                         s.saved[i].join(moved);
+                        // A whole unconditional store replaces, rather
+                        // than joins, a previous must-origin for va_arg.
+                        if (v.size==64 && covered==255 && bounds() && bounds()->list)
+                            s.saved[i].full=moved.full;
                         if (v.size==64) s.saved_alias[i]=s.result_alias[copy];
                     }
                 }
@@ -2743,7 +2797,18 @@ struct EntryFlow {
             }
             WinImportResult result{};
             const bool trusted=imported(s,ins,v,next,result);
-            if (auto *frames=bounds()) {
+            if (auto *frames=bounds();frames && frames->list) {
+                const auto sp=s.relative[4];
+                if (!win64_abi.call_frame(sp) || s.escaped || reads.conflict || level)
+                    return Route::Reject;
+                const auto name=ordinary_call(image,ip,ins,v,first,end);
+                if (frames->list->submitted(s,name,work)) return Route::Done;
+                // Disjoint helper writes cannot affect the home or
+                // private cursor. Never carry it through shadow space.
+                if (!name.empty() || !win64_private_call_mask(image,ip,work)) return Route::Reject;
+                for (const auto &[slot,value]:s.pointers)
+                    if (slot<sp+int(win64_abi.shadow)) return Route::Reject;
+            } else if (frames) {
                 const auto sp=s.relative[4];
                 if (!frames->submit(s,trusted ? UINT32_MAX : op.target,work)) return Route::Reject;
                 if (!trusted) {
@@ -3249,6 +3314,75 @@ WinExtent win64_stack_extent(const Image &image,U32 target,unsigned slots,unsign
     });
     if (!ok) return WinExtent::Open;
     return frames.conditional ? WinExtent::Assumed : WinExtent::Bounded;
+}
+
+// A saved home is not itself a use. Prove that the unmodified word
+// is the first va_arg of an output routine and that the caller passed
+// an immutable format needing that particular integer or pointer.
+unsigned win64_format_read(const Image &image,U32 target,unsigned slot,const FunctionCFG &cfg,
+                           U32 entry,U32 site,unsigned &work) {
+    if (!slot || slot>=4 || !work || !image.import_directory.present) return 0;
+    const auto pos=cfg.index_at(site);
+    if (pos==FunctionCFG::absent) return 0;
+    EntryCheck::Frames::List list{slot};
+    EntryCheck::Frames frames;
+    frames.list=&list;
+    auto &root=frames.pending.emplace_back(EntryCheck::Frames::Window{target,base_slot});
+    root.registers.fill(none);
+    root.registers[4]=0;
+    EntryCheck check{EntryCheck::Kind::Frame,0,&frames};
+    const auto audit=inspect_reads(image,target,work,nullptr,nullptr,nullptr,nullptr,0,0,&check);
+    if (!work || !list.format || audit.conflict || audit.nonhome_escape || audit.indexed) return 0;
+    const SSARegister reg{SSARegister::Bank::Gpr,unsigned(EntryReads::win[std::countr_zero(list.format)]),UINT64_MAX};
+    const auto origin=BraunSSA(cfg,entry,pos,work,image,reg).sources();
+    if (!work || origin.from_entry || origin.unresolved || origin.writers.size()!=1) return 0;
+    --work;
+    const auto &row=cfg.instructions[origin.writers.front()];
+    const auto op=cfg.micro_ir().read(image,row.ip,row.length);
+    if (!op || op.ins->mnemonic!=ZYDIS_MNEMONIC_LEA || op.operands[0].size!=64 ||
+        !image.loader_unchanged(row.ip,row.length)) return 0;
+    const auto rva=xref::static_address(image,row.ip,*op.ins,op.operands[1]);
+    if (!rva) return 0;
+    const auto bytes=image.at(*rva);
+    const unsigned unit=list.wide ? 2 : 1;
+    std::array<char,256> buffer;
+    unsigned count=0;
+    for (;count<buffer.size();++count) {
+        if (!work || (count+1)*unit>bytes.size()) return 0;
+        --work;
+        if (unit==2 && bytes[2*count+1]) return 0;
+        if (!(buffer[count]=char(bytes[unit*count]))) break;
+    }
+    if (count==buffer.size() || !image.readonly_section(*rva,(count+1)*unit) ||
+        !image.loader_unchanged(*rva,(count+1)*unit)) return 0;
+    std::string_view fmt(buffer.data(),count);
+    while (true) {
+        const auto mark=fmt.find('%');
+        if (mark==fmt.npos) return 0;
+        fmt.remove_prefix(mark+1);
+        if (!fmt.starts_with('%')) break;
+        fmt.remove_prefix(1);
+    }
+    const auto skip=[&](std::string_view set) {
+        while (!fmt.empty() && set.find(fmt.front())!=set.npos) fmt.remove_prefix(1);
+    };
+    skip("-+ #0");
+    skip("0123456789");
+    if (fmt.starts_with('.')) {fmt.remove_prefix(1);skip("0123456789");}
+    const auto has=[&](std::string_view set){return !fmt.empty() && set.find(fmt.front())!=set.npos;};
+    if (has("pSs")) return 255;
+    if (has("cCdiouxX")) return 15;
+    if (fmt.starts_with("ll") || fmt.starts_with("I64")) {
+        fmt.remove_prefix(fmt.front()=='I' ? 3 : 2);
+        return has("diouxX") ? 255 : 0;
+    }
+    if (has("lhw")) {
+        const bool string_only=fmt.front()=='w';
+        fmt.remove_prefix(1);
+        if (has("Ss")) return 255;
+        if (has("cC") || (!string_only && has("diouxX"))) return 15;
+    }
+    return 0;
 }
 
 WinEntryReads win64_stack_reads(const Image &image,U32 target,unsigned &work,const FunctionCode *owner,Byte relay) {

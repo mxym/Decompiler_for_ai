@@ -1703,6 +1703,71 @@ def deferred_consumers(exe, path):
 
 
 
+def formatted_homes(exe, path):
+    pre, unwind, post = FRAME
+    def check(symbol="__stdio_common_vsprintf", fmt="key=%% %s", *, provider="ucrtbase.dll",
+              before="", after="", slot="68", spill=True, writable=False, wide=False):
+        # A saved R9 reaches a CRT argument list, through a private
+        # spill and a separate helper or as a register. Neither the
+        # store to its own home nor a same-named routine suffices.
+        bodies, headers, pos = [], [], 0x1000
+        def add(data, header="01000000"):
+            nonlocal pos
+            start = pos
+            bodies.append(data)
+            headers.append(header)
+            pos += (len(data)+15) & ~15
+            return start
+        leaves = [add(B("31c0 c3")) for _ in range(6)]
+        code = B("56 4883ec40 4c89c6 4c894c2468 "+before)
+        if spill:
+            code += B("488d4424"+slot+" 4889442438")
+            code += direct(0xe8, pos+len(code), leaves[0])
+            code += B("488b442438 4889442428 4989f1 "+after)
+        else:
+            code += B("488d5424"+slot+" 4c89c1 "+after)
+        code += B("ff15")+struct.pack("<i", 0x2160-pos-len(code)-6)
+        bridge = add(code+B("4883c440 5ec3"), "01050200 05720160")
+        code = B("5356 4883ec28 4889cb 4889d6 488b01")
+        for f in leaves:
+            code += direct(0xe8, pos+len(code), f)
+        code += B("4889d9 31d2 4989f1 4c8d05")
+        code += struct.pack("<i", 0x20c0-pos-len(code)-4)
+        code += direct(0xe8, pos+len(code), bridge)
+        root = add(code+B("4883c428 5e5b c3"), "01060300 06420260 01300000")
+        jobs = []
+        for bank in ("4889d9 4889fa", "4889f9 4889da"):
+            code = pre+B(bank)
+            site = pos+len(code)
+            add(code+direct(0xe8,site,root)+post, unwind)
+            jobs.append(f"explain call:rva:{site:x} 1")
+        data, starts = program(bodies)
+        struct.pack_into("<I", data, 0x98+16, starts[-1])
+        append_unwind(data, headers)
+        add_crt_import(data, provider, symbol, writable=writable)
+        raw = struct.unpack_from("<I", data, 0x98+240+40+20)[0]
+        encoded = (fmt+"\0").encode("utf-16le" if wide else "ascii")
+        data[raw+0xc0:raw+0xc0+len(encoded)] = encoded
+        path.write_bytes(data)
+        rows = list(map(text, run(exe, path, jobs+jobs[::-1], mode="--session-compact")))
+        assert rows == rows[::-1], rows
+        return rows
+
+    for name, spill, wide in (("__stdio_common_vsprintf", True, False),
+                              ("__stdio_common_vswprintf", True, True),
+                              ("vprintf", False, False)):
+        for expected, options in (
+                (True, {}), (True, {"fmt":"width: %08I64x"}),
+                (False, {"fmt":"%%s"}), (False, {"fmt":"%.3f"}),
+                (False, {"fmt":"%q"}), (False, {"writable":True}),
+                (False, {"provider":"unrelated.dll"}), (False, {"slot":"60"}),
+                (False, {"before":"c644246b00"}),
+                (False, {"after":"4531c9" if spill else "31c9"}),
+                (False, {"after":"c644242c00" if spill else "31d2"})):
+            for row in check(name, spill=spill, wide=wide, **options):
+                assert ("sub_" in row)==expected and "rdx=" in row, (name, options, row)
+
+
 def helper_limits(exe, path):
     # Both wrappers save and restore RCX and RDX. The second wrapper
     # spends either its target allowance or its instruction allowance
@@ -2434,6 +2499,7 @@ def win64(exe, path):
     body_cache_orders(exe, path)
     helper_limits(exe, path)
     deferred_consumers(exe, path)
+    formatted_homes(exe, path)
     bounded_object(exe, path)
     image_receivers(exe, path)
     receiver_relays(exe, path)

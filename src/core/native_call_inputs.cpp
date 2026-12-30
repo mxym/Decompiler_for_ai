@@ -1477,10 +1477,11 @@ struct InputTransfer : InputConclusion {
     // an earlier conditional write leaves the saved origin uncertain.
     unsigned restored_inputs=0,restored_wide=0,conditional_inputs=0;
     struct DeferredInput {
-        U32 target;
+        U32 target,site;
         unsigned char source,slot,bytes;
     };
     std::vector<DeferredInput> deferred_inputs;
+    unsigned observed_moves=0;
     unsigned entry_deref=0,passed_deref=0;
     unsigned displaced=0;
     bool needs_cleanups=false,cleanup_unwinds=false;
@@ -3845,9 +3846,9 @@ struct InputTransfer : InputConclusion {
             local.active=budget.active;
             const auto proof=inspect(image,target,local,depth+1);
             late_work=local.instructions;
-            // A bridge may spend its only target on itself. Residual
-            // instruction credit says nothing about its descendants.
-            partial.limited=proof.limited || !late_work || local.dependencies;
+            // Only the complete child below can settle an untouched
+            // position. Even a returning leaf can save a dead register
+            // to a home, or pass the address to an opaque call.
             const auto &args=proof.inputs;
             if (!local.cycles && args.resolved && !args.bounded_body &&
                 !args.required && !args.unresolved && !args.encoded) return proof;
@@ -4239,7 +4240,7 @@ struct InputTransfer : InputConclusion {
                     if (child.limited && (i>=child_inputs.count || !child_inputs.bits[i] ||
                         ((child_inputs.vectors|child_inputs.required)&(1u<<i)))) {
                         if (callee && !reads[source] && (v.bytes==15 || v.bytes==255))
-                            deferred_inputs.push_back({callee,static_cast<unsigned char>(source),
+                            deferred_inputs.push_back({callee,base+s.off-ins.length,static_cast<unsigned char>(source),
                                                        static_cast<unsigned char>(i),v.bytes});
                         continue;
                     }
@@ -5708,7 +5709,13 @@ struct InputTransfer : InputConclusion {
             win64_integer_consumers(image,proof,wanted,work,WinConsumer::Observed);
             for (const auto &item:group) {
                 if (reads[item.source] || proof.xmm[item.slot] || proof.consumed[item.slot]) continue;
-                const auto used=proof.demanded[item.slot]&item.bytes;
+                unsigned used=proof.demanded[item.slot]&item.bytes;
+                if (!used && graph && proof.complete && proof.normal && proof.escaped &&
+                    !proof.nonhome_escape && (proof.saved_home&(1u<<item.slot))) {
+                    const auto mask=win64_format_read(image,target,item.slot,*graph,base,item.site,work);
+                    if (!(mask&~item.bytes)) used=mask;
+                }
+                if (used==255) observed_moves|=1u<<item.source;
                 // A narrow comparison is a genuine consumer of an
                 // explicitly transported low dword. Neither a high lane
                 // alone nor a register copy alone can qualify it.
@@ -6510,7 +6517,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     if (!depth && !probe.deferred_inputs.empty() && !result.inputs.resolved)
         for (const auto &move:probe.deferred_inputs) {
             const auto i=win64_abi.ordinal(move.source);
-            if (i>=0 && !probe.reads[move.source])
+            if (i>=0 && !probe.reads[move.source] && !(probe.observed_moves&(1u<<move.source)))
                 result.inputs.deferred_moves|=static_cast<std::uint8_t>(1u<<i);
         }
     if (result.inputs.stack_conflict) return result;
