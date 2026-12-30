@@ -4,46 +4,42 @@
 
 可下载 Windows x64 或 Linux x86-64 预编译包。解压后在该目录用 PowerShell 的 `.\dfa.exe` 或 Linux 的 `./dfa` 运行。下例的 `dfa` 表示已将该目录加入 PATH。[下载发行包](https://github.com/mxym/Decompiler_for_ai/releases/latest)
 
-Linux 预编译包在 Ubuntu 22.04 验证，依赖 glibc 2.34 或更新版本，以及提供 `GLIBCXX_3.4.30` 的 libstdc++。其他发行版也可从源码构建。
+Linux 预编译包在 Ubuntu 22.04（glibc 2.35、libstdc++ 提供 `GLIBCXX_3.4.30`）验证。其他发行版也可从源码构建。
 
 ```sh
 dfa program.exe
-dfa program.exe --xref=0x2040 --native-limit=4 --json
-dfa program.exe --session-compact
+dfa program.exe --functions --native-limit=4 --json=v2
+dfa program.exe --explain=entry --source-map=delta --json=v2
+dfa program.exe --session-compact --json=v2
 ```
 
-在会话里每行输入一次查询。同一文件的映射、xref 索引和最近函数的解码结果可以复用。
+会话每行输入一次查询，复用文件映射、xref 索引和最近函数的解码结果。JSON v2 返回的 `at` 可直接用于下次查询。地址写成 `0x2040` 或 `rva:2040`，行数仍用十进制。用 `dfa --help=commands` 查看命令行和会话语法。
 
-用当前源码构建的 DFA，想知道谁调用了 `0x2040`、传了什么，可以一次取回第一处直接 CALL 的原指令和一行正文。
+想知道谁调用了 `0x2040`、传了什么，可以一次取回第一处直接 CALL 的原指令和一行正文。
 
 ```text
 explain caller:rva:2040 1
 ```
 
-把目标写成 `caller:rva:2040,2` 取第二处。返回的 `call.rva` 是实际调用位置，正文可能从更早的赋值开始。若已知调用指令在 `0x1820`，用 `explain call:rva:1820 1` 直接读这一处，省去全局引用查询。需要先挑选调用时，可用 `xref call:rva:2040 4` 列出四处，再用 `explain call:@1 1` 取第一处。
+把目标写成 `caller:rva:2040,2` 取第二处。`call.at` 是实际调用位置，正文可能从更早的赋值开始。若已知调用指令在 `0x1820`，用 `explain call:rva:1820 1` 直接读这一处，省去全局引用查询。
 
 只追第 2 处调用前的 RDX，可用 `origin caller:rva:2040,2,rdx`。只查到达这处的条件，用 `guards caller:rva:2040,2`。
 
-用当前源码构建的 `dfa program.exe --explain=entry --source-map` 可取得[每行伪代码对应的指令地址](docs/CLI.md#伪代码对应的指令)。默认输出省略这组地址。
+`--source-map` 返回[每行伪代码对应的指令地址](docs/CLI.md#伪代码对应的指令)，`--source-map=delta` 对同一组地址做差分编码。默认省略映射。
 
-其他会话示例
+在新会话里，若 `calls` 返回的 `first_handle` 为 `@call:1`，可在其他查询后用这个编号回到第一个调用点。
 
 ```text
-explain entry 4
+calls direct:entry 4
 asm entry 3
-xref 2040 4
-xref 2040 4 4
-search-in .rdata invalid configuration
-xref @1
-asm @1
-function-asm 1020,1840,2090 4
-guards 186a 3
+explain @call:1 4 source-map=delta
 ```
 
-首次查大文件引用时，可以输入 `xref 2040 4 &`，收到 `{"pending":"xref"}` 后继续查询其他地址。输入 `wait` 取回引用页，再用 `@1` 或 `next` 浏览。每个会话可同时保留一个后台查询。
+首次查大文件引用时，可输入 `xref 0x2040 4 &`，后台建索引期间继续查正文。用 `status` 看进度，`wait` 取回引用页，或用 `cancel` 取消。关闭输入会取消未领取的任务。Windows 在 NTFS 和 exFAT 上复用持久化索引前都会[校验相关文件内容](docs/CLI.md#缓存与退出码)。
 
 | 想了解什么 | 命令 |
 | --- | --- |
+| 不知道地址，先找函数、导出、符号或跳表 | `--functions`、`--exports`、`--symbols`、`--switches`。前三项可用 `=名称片段` 过滤，最后一项可用 `=RVA` 限定函数 |
 | 函数做什么，尽量少看文本 | `--explain=RVA` |
 | [按状态展开函数](docs/CLI.md#按状态展开函数)，看各入口的调用和返回写入 | `"--explain=入口[*]"`，再用 `"--explain=入口[3]"` 看状态 3 |
 | 指令、寄存器或确切的操作数 | `--asm=RVA` 或 `--function-asm=RVA` |
@@ -52,7 +48,8 @@ guards 186a 3
 | 参数指向了哪些字段，读写多少位 | `--fields=RVA`。没有调试信息也能查偏移和嵌套指针，见[结构体访问](docs/CLI.md#结构体访问) |
 | 这个函数调用了谁 | `--calls=RVA`。相同的直接目标只列一次，导入跳板显示目标名。尾跳可用 `--function-asm=RVA` 查看 |
 | 哪里引用了某个地址或数据槽 | `--xref=RVA` |
-| UTF-8、UTF-16LE 字符串、文件偏移和映像地址 | `--search=TEXT --search-index --json` |
+| UTF-8、UTF-16LE、UTF-16BE 字符串及地址 | `--search=TEXT --json=v2`。用 `--search-ignore-case` 忽略大小写，非 ASCII 关键词采用 Unicode 单码点折叠 |
+| 哪些区间受异常处理程序保护 | `--handlers=RVA --json=v2`，按页查看保护区间、清理动作与落地块 |
 | 连续换词，或只搜指定段 | 会话内用 `search TEXT` 或 `search-in .rdata TEXT`，先返回第一批命中。`limited` 为真时用 `search-next` 继续 |
 | 哪些分支能走到一个指令地址 | `--guards=RVA`，返回分支方向及可核对的比较指令 |
 | Windows 转储中已采集的代码和数据 | `dfa app.dmp --header` 查看首个模块，`--header=modules` 列出基址，`--explain=va:地址` 自动选择所属模块。当前源码支持[另存模块快照和自有程序取样](docs/CLI.md#运行时镜像) |
@@ -88,6 +85,8 @@ python tests/test_native_xref_oversize.py build/dfa
 后续改进的重点和验收方法见[优化路线](docs/ROADMAP.md)。开发中的问题、解决方法、复现命令和实测结果见[开发测试日志](docs/devlog/README.md)。并行开发时，每个主题单独写一篇。
 
 ## 覆盖范围
+
+0.3.0 改进了 Win64 栈参数和 SysV AMD64 调用恢复，能跟踪更多跨块赋值和浮点参数。ELF64 可从 `.eh_frame` 和 LSDA 读取异常路径。Win64 增加 Rust MSVC `panic=unwind` 的 FH3 和静态链接 CRT（`/MT`）的 FH4、SEH 识别。间接调用和无调试信息的对象类型仍可能无法确定。
 
 [50 个 Win64 项目上的 DFA、IDA 与 Ghidra 对比](docs/devlog/2026-12-20-native-module-comparison.md)记录了首次响应、正文 token、调用实参和控制流覆盖率。可用[批量脚本](tools/native_call_benchmark/README.md)复测。
 
