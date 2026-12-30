@@ -712,8 +712,34 @@ def sparse_stack(exe, path):
     assert "[in rcx,r9,mem64[rsp+32]=rsp+56]" in full, full
 
 
+def dispatch_inputs(exe, path):
+    from test_d_abi import table_call
+
+    # Ordinary discovery can reach the default, without visiting
+    # the final arm. The caller only freshly defines the selector.
+    def inspect(arm="89c8 c3", last=0x1060, group="b903000000"):
+        body = bytearray(b"\xcc"*512)
+        head = B("89c8 83f803 7739 89c0 4c8d1d")
+        head += struct.pack("<i", 0x2018-0x1000-len(head)-4) + B("49630483 4c01d8 ffe0")
+        body[:len(head)] = head
+        for at, code in ((0x40, "89c8 c3"), (0x50, "8d4101 c3"), (0x60, arm)):
+            data = B(code)
+            body[at:at+len(data)] = data
+        return table_call(exe, path, body, "01000000", B(group), (0x1040, 0x1050, 0x1040, last))
+
+    assert inspect() == "sub_1000(3)"
+    assert inspect("89c8 01d0 c3", group="b903000000 ba13000000") == "sub_1000(3,edx=19)"
+    for arm in ("89c8 4401c0 c3", "89c8 4401c8 c3", "f30f2cc2 c3", "89c8 03442428 c3"):
+        row = inspect(arm)
+        assert "sub_1000(" not in row and "ecx=3" in row, (arm, row)
+    for target in (0x1061, 0x1200, 0x5000):
+        row = inspect(last=target)
+        assert "sub_1000(" not in row and "ecx=3" in row, (target, row)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        dispatch_inputs(sys.argv[1], Path(tmp) / "dispatch-inputs.dll")
         carried_uses(sys.argv[1], Path(tmp) / "uses.dll")
         repeated_scalars(sys.argv[1], Path(tmp) / "repeated.dll")
         copied_bytes(sys.argv[1], Path(tmp) / "copies.dll")

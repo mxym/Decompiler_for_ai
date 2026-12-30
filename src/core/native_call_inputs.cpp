@@ -1487,7 +1487,7 @@ struct InputTransfer : InputConclusion {
     };
     std::vector<Point> points;
     unsigned pending_rows=0;
-    bool dispatch_replay=false,window_dispatch=false,guarding=false;
+    bool dispatch_replay=false,computed_exit=false,guarding=false;
     // A local write is a loop candidate only on the current linear path.
     struct CursorStore { U32 ip=0; int id=-1,offset=0; } cursor;
 
@@ -4710,7 +4710,15 @@ struct InputTransfer : InputConclusion {
             const bool indirect_tail=tail && dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE;
             if (indirect_tail) {
                 if (local_dispatch(s,index)) return inconsistent_decode ? Route::Reject : Route::Done;
-                if (dest.type==ZYDIS_OPERAND_TYPE_REGISTER && bytes.size()<extent) window_dispatch=true;
+                // A computed jump can reach a local arm that was not
+                // part of the ordinary prefix. Only an intact incoming
+                // target or a simple memory tail can still support a
+                // caller-only proof before the table walk.
+                if (dest.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const int id=gpr_number(dest.reg.value);
+                    computed_exit|=id<0 || !s.values[id].origin || s.values[id].bytes!=255;
+                } else if (dest.type==ZYDIS_OPERAND_TYPE_MEMORY)
+                    computed_exit|=dest.mem.index!=ZYDIS_REGISTER_NONE;
             }
             if (leaf_only && (!tail || indirect_tail)) {
                 unknown_jump|=indirect_tail;
@@ -5355,6 +5363,7 @@ struct InputTransfer : InputConclusion {
     WinCallTrial physical_candidate() const {
         const bool interrupted=!normal_exit && !exhausted && !open_tail && !direct_tail;
         if (!physical_ready || depth || unix_abi || layout || extended || shared_lifetime || leaf_only ||
+            (unknown_jump && computed_exit) ||
             output_destination() ||
             (high_reads&~low_reads) || stack_argument_address || reused_homes || scratch_homes ||
             (pending_vectors&~scalar_vectors) || (scalar_vectors&~typed_vectors) ||
@@ -5974,7 +5983,7 @@ struct InputTransfer : InputConclusion {
         // A branch cutoff, a moved value or a home-area reload is not an
         // unchanged register merely surviving into an opaque subcall.
         if (!depth && !unix_abi && !layout && !result.resolved && !uncertain_flow &&
-            !input_conflict && !storage_risk && !high_only && contiguous &&
+            !input_conflict && !storage_risk && !high_only && contiguous && !(unknown_jump && computed_exit) &&
             (normal_exit || (direct_tail && !open_tail && !unknown_jump)) &&
             result.count && result.unresolved && !leaf_only) {
             unsigned suffix=0;
@@ -6622,7 +6631,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     // A register jump in the short window may be a local switch with
     // cases beyond that window. Only replay a single mapped runtime
     // function within the existing cap. No larger nested probes.
-    const bool table_replay=probe.window_dispatch && !depth && !layout && !shared && !inferred_leaf &&
+    const bool table_replay=probe.computed_exit && n<extent && !depth && !layout && !shared && !inferred_leaf &&
         !result.inputs.resolved && !probe.indirect_return_storage && !probe.stack_argument_address &&
         extent<=InputTransfer::retry_limit && bytes.size()>=extent && piece && piece->entry_end==piece->end &&
         image.readonly_section(target,extent,true) && image.contiguous_code(target,extent);
