@@ -18,6 +18,43 @@ SAVE = B("4c896c2428")
 ARMS = SAVE+B("4531ed"), SAVE+B("41bd01000000")
 
 
+def named_locals(exe, path):
+    from native_leaf_slots import named_charge
+    from test_native_debug import indexed_frame
+    file = path.with_suffix(".so")
+
+    def case(first="893c24", second="89442404", *, before="", between="", after="",
+             name=b"vat", overlap=False):
+        data = named_charge(issue="duplicate")
+        at = data.rindex(b"fee\0")
+        data[at:at+3] = name
+        if overlap:
+            assert data[at+8:at+11] == B("029164")
+            data[at+10] = 0x62  # CFA-30 overlaps two bytes of CFA-32.
+        body = B("4883ec18 "+before+first+" 8d047f "+between+second+" 8b0424 03442404 "+after+" 4883c418 c3")
+        assert len(body) <= 32
+        # Update the symbol and declaration ranges together with the FDE.
+        data = data.replace(struct.pack("<QI", 0x401020, 20), struct.pack("<QI", 0x401020, len(body)))
+        data[0x220:0x220+len(body)] = body
+        file.write_bytes(indexed_frame(data, len(body), bytes([0x44, 14, 32, 0x40+len(body)-5, 14, 8])))
+        compact, full, raw, again = run(exe, file, ["explain 1020", "decompile 1020",
+                                                    "function-asm 1020", "explain 1020"])
+        assert compact == again and "fee" not in text(raw)
+        return text(compact), text(full)
+
+    for views, lhs, rhs in ((case(), "fee", "vat"), (case("897c2404", "890424"), "vat", "fee")):
+        expected = [lhs+" = units", rhs+" = u32(units * 3)", "return u32(fee + vat)"]
+        assert views[0].splitlines() == expected and views[1].splitlines() == [s+";" for s in expected], views
+
+    # Ordinary instruction names may survive a failed expression proof.
+    # Neither view may publish a partial set of source definitions.
+    for compact, full in (case(name=b"fee"), case(overlap=True), case(second="89442402"),
+                          case(after="c644240300"), case(between="6689442403"), case(before="8b1424"),
+                          case(between="488d4c2404"), case(between="4989e0"), case(between="66894424ff"),
+                          case(between="7504"), case(between="89442404")):
+        assert "rsp" in compact and "return u32(fee + vat)" not in compact+full, (compact, full)
+
+
 def frame_inputs(exe, path):
     # A matched declaration cannot justify hiding a SysV save when
     # the callee may still observe the original nonvolatile input.
@@ -541,4 +578,5 @@ if __name__ == "__main__":
         sparse_stack(exe, path)
         joined_error(exe, path)
         frame_inputs(exe, path)
+        named_locals(exe, path)
     print("[PASS] x86-64 stack evidence")

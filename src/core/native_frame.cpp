@@ -989,61 +989,74 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
     return result;
 }
 
+// Distances from the CFA use the caller's stack pointer before CALL.
+std::int64_t local_base(const Locals &locals,const Locals::Slot &slot,std::int64_t stack) {
+    return locals.cfa.empty() ? stack+slot.offset : std::int64_t{8}-slot.offset;
+}
+
+// Display can omit an uncertain operand. Scalar replacement needs every
+// overlapping access to denote the same complete, nonescaping object.
 template<class Code,class Emit>
-void visit_fixed_locals(const Image &image,const Locals &locals,Code &code,bool pdb,Emit emit) {
-    if (locals.slots.empty()) return;
+bool visit_fixed_locals(const Image &image,const Locals &locals,Code &code,bool pdb,Emit emit,
+                        const ScalarFrame *scalar=nullptr) {
+    if (locals.slots.empty()) return false;
     const auto frame=checked_frame(image,code,locals,pdb,FramePurpose::Locals);
-    if (!frame) return;
+    if (!frame) return false;
     const auto &[first,saved,allocation,calls]=*frame;
-    const auto shadow=image.sysv_abi() ? 0u : 32u;
-    auto body=code.ops.lower_bound(first);
-    for (auto it=body;it!=code.ops.end();++it) {
+    const auto stack=-std::int64_t(saved)-allocation;
+    if (scalar && (calls || stack!=scalar->sp || first!=scalar->body->first)) return false;
+    const auto lower=stack+(calls && !image.sysv_abi() ? win64_abi.shadow : 0);
+    for (auto it=code.ops.lower_bound(first);it!=code.ops.end() && (!scalar || it!=scalar->restore);++it) {
         auto &[ip,op]=*it;
-        if (op.names && !op.names->field.empty()) continue;
-        if (!local_operation(op.ins.mnemonic) && op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA) continue;
-        for (unsigned i=0;i<op.ins.operand_count_visible && i<2;++i) {
+        const bool address=op.ins.mnemonic==ZYDIS_MNEMONIC_LEA;
+        const bool eligible=(!op.names || op.names->field.empty()) && (address || local_operation(op.ins.mnemonic));
+        if (!eligible && !scalar) continue;
+        for (unsigned i=0;i<op.ins.operand_count_visible && (i<2 || scalar);++i) {
             const auto &v=op.ops[i];
+            if (scalar && (operands(v)&sp) && !scalar->offset(v)) return false;
             if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.base!=ZYDIS_REGISTER_RSP ||
-                v.mem.disp.value<0 || v.mem.disp.value>=allocation) continue;
-            const bool address=op.ins.mnemonic==ZYDIS_MNEMONIC_LEA;
+                v.mem.disp.value>=allocation || (!scalar && v.mem.disp.value<0)) continue;
             if (address) {
                 if (i!=1 || op.ops[0].size!=64 || op.ins.address_width!=64 ||
                     v.mem.type!=ZYDIS_MEMOP_TYPE_AGEN || v.mem.index!=ZYDIS_REGISTER_NONE) continue;
             } else if (!frame_slot(v,op.ins.address_width) || !v.size || v.size%8) continue;
-            const auto offset=static_cast<U32>(v.mem.disp.value);
+            const auto offset=stack+v.mem.disp.value;
             const auto bytes=address ? 0u : v.size/8u;
             const auto end=offset+(address ? 1 : bytes);
             const Locals::Slot *match=nullptr;
             U32 within=0;
             for (const auto &slot:locals.slots) {
-                const auto base=locals.cfa.empty() ? std::int64_t(slot.offset) :
-                    std::int64_t(saved)+allocation+8-slot.offset;
-                if (ip+op.ins.length<=slot.begin || ip>=slot.end ||
-                    end<=base || offset>=base+slot.bytes) continue;
+                const auto base=local_base(locals,slot,stack);
+                if (end<=base || offset>=base+slot.bytes) continue;
+                if (scalar) {
+                    if (slot.name.empty()) continue;
+                    if (!eligible || i>=2 || offset!=base || bytes!=slot.bytes) return false;
+                } else if (ip+op.ins.length<=slot.begin || ip>=slot.end) continue;
                 if (match || ip<slot.begin || ip+op.ins.length>slot.end ||
-                    base<(calls ? shadow : 0) || base+slot.bytes>allocation ||
-                    offset<base || end>base+slot.bytes) {
+                    base<lower || base+slot.bytes>stack+allocation || offset<base || end>base+slot.bytes) {
+                    if (scalar) return false;
                     match=nullptr;
                     break;
                 }
                 match=&slot;
-                within=offset-static_cast<U32>(base);
+                within=static_cast<U32>(offset-base);
             }
-            if (!match || match->name.empty()) continue;
-            auto name=local_access(match->name,match->fields,within,bytes,false);
-            if (name.empty()) continue;
-            emit(ip,op,i,match,std::move(name));
+            if (match && !match->name.empty() && !emit(ip,op,i,*match,within,bytes)) return false;
         }
     }
+    return true;
 }
 
 void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &code,bool pdb) {
     visit_fixed_locals(image,locals,code,pdb,
-        [&](U32 ip,FunctionOp &op,unsigned i,const Locals::Slot *,std::string name) {
+        [&](U32 ip,FunctionOp &op,unsigned i,const Locals::Slot &slot,U32 within,U32 bytes) {
+            auto name=local_access(slot.name,slot.fields,within,bytes,false);
+            if (name.empty()) return true;
             auto &names=code.operand_names[ip];
             names.address_base=false;
             names.inputs[i]=std::move(name);
             op.names=&names;
+            return true;
         });
 }
 
@@ -1143,13 +1156,40 @@ bool restored_caller_writes(const Image &image,const FunctionCode &code) {
     return verified_exits(image,code,FramePurpose::CallWrites);
 }
 
-FixedLocals fixed_local_operands(const Image &image,const FunctionCode &code,const Project &types) {
-    FixedLocals result;
-    visit_fixed_locals(image,types.local_variables(),code,types.from_pdb(),
-        [&](U32 ip,const FunctionOp &,unsigned i,const Locals::Slot *s,const std::string &) {
-            result.emplace(std::pair{ip,i},s);
-        });
-    return result;
+bool ScalarFrame::named_definitions(const Image &image,const FunctionCode &code,const Project &types,Definitions &out) const {
+    if (bp || sp>=0 || code.has_targets || !code.jumps.empty()) return false;
+    const auto &locals=types.local_variables();
+    const auto &[ret,tail]=*code.ops.rbegin();
+    unsigned names=0;
+    for (const auto &s:locals.slots) {
+        if (s.name.empty()) continue;
+        const auto at=local_base(locals,s,sp);
+        if (s.fields.size()!=1 || !s.fields[0].name.empty() || s.fields[0].count ||
+            s.fields[0].offset || s.fields[0].bytes!=s.bytes || at<bottom || at+s.bytes>top || register_name(s.name) ||
+            s.name.starts_with("arg") || s.name.starts_with("local") ||
+            s.name.starts_with("mem") || s.name=="v0" || s.name=="return" ||
+            s.end<std::uint64_t(ret)+tail.ins.length) return false;
+        // Named and anonymous blockers forbid reuse even in disjoint scopes.
+        for (const auto &p:locals.slots) if (&p!=&s) {
+            const auto b=local_base(locals,p,sp);
+            if (p.name==s.name || (b<at+s.bytes && at<b+p.bytes)) return false;
+        }
+        ++names;
+    }
+    if (!names) return false;
+    Definitions definitions;
+    std::vector<bool> defined(locals.slots.size());
+    const auto observe=[&](U32 ip,const FunctionOp &op,unsigned i,const Locals::Slot &slot,U32,U32) {
+        const auto index=&slot-locals.slots.data();
+        const auto action=op.ops[i].actions;
+        if (defined[index]) return action==ZYDIS_OPERAND_ACTION_READ;
+        if (i || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || action!=ZYDIS_OPERAND_ACTION_WRITE) return false;
+        defined[index]=true;
+        return definitions.emplace(ip,slot.name).second;
+    };
+    if (!visit_fixed_locals(image,locals,code,types.from_pdb(),observe,this) || definitions.size()!=names) return false;
+    out=std::move(definitions);
+    return true;
 }
 
 // Only integer and pointer declarations have a complete sequence of

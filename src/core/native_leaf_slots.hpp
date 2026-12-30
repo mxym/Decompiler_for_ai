@@ -5,10 +5,6 @@
 
 namespace dfa::native {
 
-// A verified operand refers to the original location record, never a
-// rendered member name. The owning automatic project outlives this lookup.
-using FixedLocals=std::map<std::pair<std::uint32_t,unsigned>,const DebugTypes::Locals::Slot *>;
-FixedLocals fixed_local_operands(const Image &image,const FunctionCode &code,const Project &types);
 
 // Coordinates are relative to RSP on entry. Do not confuse a saved RBP,
 // the return address, or the Win64 home area with private scalar storage.
@@ -131,53 +127,9 @@ struct ScalarFrame {
         return (v.mem.base==ZYDIS_REGISTER_RBP ? bp : sp)+v.mem.disp.value;
     }
 
-    // Do not infer a name from a displacement. native_frame must have
-    // attached the same scalar to the actual operand at every access.
-    // The map is keyed by the defining instruction's RVA, not a guessed
-    // register lifetime or a name borrowed from another use of the slot.
+    // Each definition borrows its source name from one verified slot.
     using Definitions=std::map<std::uint32_t,std::string_view>;
-    bool named_definitions(const Image &image,const FunctionCode &code,const Project &types,Definitions &out) const {
-        if (bp || sp>=0 || code.has_targets || !code.jumps.empty()) return false;
-        const auto &locals=types.local_variables();
-        const auto checked=fixed_local_operands(image,code,types);
-        if (checked.empty()) return false;
-        const auto base=[&](const auto &s)->std::int64_t {
-            return locals.cfa.empty() ? sp+s.offset : std::int64_t{8}-s.offset;
-        };
-        const auto &[ret,tail]=*code.ops.rbegin();
-        for (const auto &s:locals.slots) {
-            if (s.name.empty()) continue; // Parameter spills and scope blockers.
-            if (s.fields.size()!=1 || !s.fields[0].name.empty() || s.fields[0].count ||
-                s.fields[0].offset || s.fields[0].bytes!=s.bytes ||
-                s.name.starts_with("arg") || s.name.starts_with("local") ||
-                s.name.starts_with("mem") || s.name=="v0" || s.name=="return" ||
-                s.end<std::uint64_t(ret)+tail.ins.length) return false;
-            const auto at=base(s);
-            if (at<bottom || at+s.bytes>top) return false;
-            // Reject reuse even if two advertised ranges are disjoint.
-            for (const auto &p:locals.slots) {
-                if (&p!=&s && (p.name==s.name ||
-                    (base(p)<at+s.bytes && at<base(p)+p.bytes))) return false;
-            }
-            bool defined=false;
-            for (auto it=body;it!=restore;++it) {
-                const auto &[ip,op]=*it;
-                for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
-                    const auto &v=op.ops[i];
-                    const auto pos=offset(v);
-                    if (!pos || *pos>=at+s.bytes || *pos+v.size/8<=at) continue;
-                    const auto bound=checked.find({ip,i});
-                    if (*pos!=at || v.size!=s.bytes*8 || bound==checked.end() || bound->second!=&s) return false;
-                    if (v.actions==ZYDIS_OPERAND_ACTION_READ && defined) continue;
-                    if (defined || i!=0 || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
-                        v.actions!=ZYDIS_OPERAND_ACTION_WRITE || !out.emplace(ip,s.name).second) return false;
-                    defined=true;
-                }
-            }
-            if (!defined) return false;
-        }
-        return !out.empty();
-    }
+    bool named_definitions(const Image &,const FunctionCode &,const Project &,Definitions &out) const;
 };
 
 class ScalarCalls;
