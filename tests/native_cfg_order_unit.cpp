@@ -901,6 +901,76 @@ void input_equations() {
     }
 }
 
+// The caller restricts EDX, not RDX. Entry zero leaves before the
+// decrement. One self-call passes n-1, a second one in case 2 passes 3.
+// All three indexed edges must be checked before that bound can escape.
+void input_tables() {
+    const auto exercise=[](unsigned change=0,std::initializer_list<std::uint8_t> replacement={}) {
+        std::array<std::uint8_t,176> bytes{
+            0x53,0x48,0x83,0xec,0x20,0x85,0xd2,0x74,0x1b,0x89,0xd3,0xff,0xcb,
+            0x89,0xda,0xe8,0xec,0xff,0xff,0xff,
+            0x4c,0x8d,0x15,0xe5,0x0f,0,0,0x49,0x63,0x04,0x9a,0x4c,0x01,0xd0,0xff,0xe0,
+            0x31,0xc0,0x48,0x83,0xc4,0x20,0x5b,0xc3,
+            0x31,0xc9,0xeb,0xf6,0xcc,0xcc,0xcc,0xcc,
+            0xba,3,0,0,0,0xe8,0xc2,0xff,0xff,0xff,0xeb,0xe6
+        };
+        // RUNTIME_FUNCTION and unwind for PUSH RBX / SUB RSP,32.
+        bytes[129]=bytes[133]=bytes[137]=0x10;
+        bytes[132]=0x40;
+        bytes[136]=0x90;
+        bytes[144]=bytes[150]=1;
+        bytes[145]=bytes[148]=5;
+        bytes[146]=2;
+        bytes[149]=0x32;
+        bytes[151]=0x30;
+        for (unsigned n=160;n<172;n+=4) {
+            bytes[n]=0x24+(n-160)*2;
+            bytes[n+1]=0xf0;
+            bytes[n+2]=bytes[n+3]=0xff;
+        }
+        std::ranges::copy(replacement,bytes.begin()+change);
+        Image image{std::span<const std::uint8_t>(bytes)};
+        auto &pe=image.pe;
+        pe.pe64=true; pe.machine=0x8664; pe.subsystem=3; pe.image_size=0x3000;
+        pe.sections.push_back({".text",0x1000,160,0,160,0x60000020});
+        pe.sections.push_back({".rdata",0x2000,16,160,16,0x40000040});
+        pe.exception.rva=0x1080;
+        pe.exception.size=12;
+        FlowListing trial;
+        const auto attempt=[&](unsigned gpr,unsigned high,unsigned credit,bool expected) {
+            unsigned work=credit;
+            const auto before=trial.ops.size();
+            const auto ok=close_input_tables(image,trial,0x1000,0x1040,gpr,high,work);
+            require(ok==expected && work<credit,"private entry table");
+            if (!ok) require(trial.ops.size()==before,"failed attempt leaked a partial graph");
+            else require(trial.switches.size()==1 && trial.switches.at(0x1022).targets==
+                         std::vector<std::uint32_t>{0x1024,0x102c,0x1034},"private slot order");
+            return credit-work;
+        };
+        if (change) {
+            attempt(2,3,4096,false);
+            return;
+        }
+        attempt(UINT32_MAX,3,4096,false);
+        const auto cost=attempt(2,3,4096,true);
+        attempt(1,3,4096,false);
+        attempt(2,4,4096,false);
+        attempt(UINT32_MAX,3,4096,false);
+        attempt(2,3,cost-1,false);
+        require(attempt(2,3,cost,true)==cost,"table work depends on query order");
+    };
+    exercise();
+    exercise(6,{0xc9});                       // the zero check observes ECX
+    exercise(9,{0x48,0x8d,0x5a,0xff});        // RBX=RDX-1 keeps unknown high bits
+    exercise(0xe,{0xca});                     // self-call passes ECX
+    exercise(0xf,{0xff,0xd0,0x90,0x90,0x90}); // unknown call target
+    exercise(0x35,{4});                       // a recursive case exceeds the caller bound
+    exercise(0x3a,{0xc3});                    // internal call bypasses the entry
+    exercise(0x34,{0xbb,3,0,0,0,0xeb,0xe0});  // a case revisits the load with index 3
+    exercise(0x34,{0x49,0x83,0xc2,4,0xeb,0xe1}); // a retry moves the table pointer
+    exercise(168,{0x27});                      // overlapping physical destination
+}
+
 void case_slots() {
     std::pmr::monotonic_buffer_resource memory;
     FunctionCode code(&memory);
@@ -997,6 +1067,7 @@ int main() {
         input_equations();
         projections();
         case_slots();
+        input_tables();
         partition();
         exceptions();
         micro_leases();

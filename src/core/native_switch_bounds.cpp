@@ -1949,6 +1949,7 @@ struct Query {
     bool capture=false;
     SwitchFacts::Memo::Budget *budget=nullptr;
     std::span<const std::uint32_t> exit_sites{};
+    const SwitchInput *input=nullptr;
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -1976,7 +1977,9 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query) {
     const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs,
-                missing,indices,field_limit,capture,budget,exit_sites]=query;
+                missing,indices,field_limit,capture,budget,exit_sites,input]=query;
+    if (input && !input->work) return {};
+    const bool bounded=input && input->gpr<16 && (goal==Goal::Bound || goal==Goal::Closure);
     auto *snapshot=capture && facts && targets.empty() ? &facts->summary : nullptr;
     const bool spill_labels=goal==Goal::SpillLabels;
     const bool copied=checked>=0 && (goal==Goal::Probe || spill_labels);
@@ -2137,6 +2140,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     unsigned exit_maximum=0;
     NarrowResults narrow;
     if (frame.body) entry.restoring=frame.begin==frame.body ? Frame::active : Frame::prologue;
+    if (bounded) entry.regs[input->gpr].low_maximum=input->maximum;
     entry.sp=0;
     entry.exposed=false;
     enqueue(start,entry);
@@ -2179,6 +2183,12 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     };
     auto local_fuel=SwitchFacts::Memo::Budget::limit(end-start);
     auto &fuel=budget ? budget->left : local_fuel;
+    if (input) fuel=std::min(fuel,input->work);
+    struct Charge {
+        const SwitchInput *input;
+        unsigned initial,&left;
+        ~Charge() { if (input) input->take(initial-left); }
+    } charge{input,fuel,fuel};
     // A restored tail transfer is not an exit proof for an active frame.
     std::array<std::vector<std::uint32_t>,2> tails;
     auto external=[&](std::int64_t target,bool restored) {
@@ -2508,8 +2518,14 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 if ((dest>=start && dest<end) || (dest>=0 && dest<image.pe.image_size &&
                     !regions.pieces.empty() && regions.locate(static_cast<std::uint32_t>(dest)).second)) {
                     if (closing && skips_guard(*known,static_cast<std::uint32_t>(dest),true)) return {};
-                    if (dest!=start || !frame.body || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-                        ins.operand_width!=64) enqueue(static_cast<std::uint32_t>(dest),{});
+                    const bool recursive=dest==start && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                                         ins.operand_width==64;
+                    if (bounded) {
+                        // A fresh invocation is covered by the entry state
+                        // only when the actual low argument stays inside it.
+                        if (!recursive || (closing && !frame.body) ||
+                            s.regs[input->gpr].low_maximum>input->maximum) return {};
+                    } else if (!recursive || !frame.body) enqueue(static_cast<std::uint32_t>(dest),{});
                 }
             }
             // A checked branch can bypass a separate failure arm that
@@ -2719,7 +2735,7 @@ std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint
 
 bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,std::uint32_t last,bool padded,
                    std::vector<std::uint32_t> *missing=nullptr,SwitchFacts::Workspace *scratch=nullptr,
-                   std::span<const std::uint32_t> exits={}) {
+                   std::span<const std::uint32_t> exits={},const SwitchInput *input=nullptr) {
     std::uint32_t jump=0;
     for (const auto &[ip,table]:tables) {
         if (!table.possible() || table.checked_local_domain()) continue;
@@ -2735,6 +2751,7 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
     Query query{Goal::Closure,first,jump,0,0,{}};
     query.missing=missing;
     query.exit_sites=exits;
+    query.input=input;
     query.facts=scratch;
     if (padded) {
         // The enclosing extent still has a fall-through. An independently
@@ -2895,9 +2912,11 @@ bool SwitchFacts::Workspace::lookup(std::uint32_t load,std::uint32_t jump,unsign
 }
 
 std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,std::uint32_t end,
-                                        std::uint32_t load,unsigned base,const Tables *known,bool through_helpers) {
-    const auto goal=through_helpers ? Goal::CarriedBase : Goal::Base;
-    if (const auto probe=walk(image,start,end,known,{goal,load,load,0,base,{}}))
+                                        std::uint32_t load,unsigned base,const Tables *known,bool through_helpers,
+                                        const SwitchInput *input) {
+    Query query{through_helpers ? Goal::CarriedBase : Goal::Base,load,load,0,base,{}};
+    query.input=input;
+    if (const auto probe=walk(image,start,end,known,query))
         return probe->base;
     return {};
 }
@@ -2931,8 +2950,10 @@ std::optional<SwitchBound> label_bound(const Image &image,std::uint32_t start,st
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
     const Tables *known,bool probe,int checked,SwitchFacts *facts,unsigned field_limit) {
+    Query query{probe ? Goal::Probe : Goal::Bound,load,jump,index,base,targets};
+    if (facts) query.input=facts->input;
     if (field_limit) {
-        Query query{Goal::Field,load,jump,index,base,targets};
+        query.goal=Goal::Field;
         query.field_limit=field_limit;
         // Private stack and memory facts are not interchangeable with
         // ordinary bounds. Reuse only immutable instruction decodes and
@@ -2945,21 +2966,19 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
     }
     if (checked>=0) {
         if (checked>=16 || base>=16 || end-start>16*1024) return {};
-        if (!probe) return walk_once(image,start,end,known,
-            {Goal::Bound,load,jump,index,base,targets,true,checked});
+        query.checked=checked;
+        if (!probe) return walk_once(image,start,end,known,query);
         if (!targets.empty()) return {};
         // Use only direct predecessors here, independent of other proposed
         // tables. The caller must keep the result provisional.
-        return walk_once(image,start,end,nullptr,
-            {Goal::Probe,load,jump,index,base,{},true,checked});
+        return walk_once(image,start,end,nullptr,query);
     }
-    Query query{probe ? Goal::Probe : Goal::Bound,load,jump,index,base,targets};
     // In ELF an adjacent cold call or a secondary FDE may depend on the
     // queried load itself. Share only single-range, register-based walks.
     if (facts && !probe && !image.is_elf() && base<16) {
         if (!facts->work) facts->work=std::make_unique<SwitchFacts::Workspace>();
         query.facts=facts->work.get();
-        if (facts->scope==SwitchFacts::Scope::Scratch)
+        if (query.input || facts->scope==SwitchFacts::Scope::Scratch)
             return walk(image,start,end,known,query);
         query.capture=true;
         SwitchFacts::Memo::Budget budget(end-start);
@@ -2985,11 +3004,12 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
 }
 
 bool switch_coverage(const Image &image,Tables &tables,std::string &partial,
-                     std::uint32_t first,std::uint32_t last,std::span<const std::uint32_t> exits) {
+                     std::uint32_t first,std::uint32_t last,std::span<const std::uint32_t> exits,
+                     const SwitchInput *input) {
     const bool clean=partial.empty();
     const bool padded=partial=="extent ends at fall-through";
     if ((partial.empty() || partial=="interrupt transfer" || padded) &&
-        closed_tables(image,tables,first,last,padded,nullptr,nullptr,exits)) {
+        closed_tables(image,tables,first,last,padded,nullptr,nullptr,exits,input)) {
         // A bounded pointer run can be complete for local predecessors
         // without proving which indices are valid source cases. The
         // joint walk rechecked the base and mask at every table read.

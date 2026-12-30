@@ -1,5 +1,6 @@
 #include "native_flow.hpp"
 #include "gpu_device.hpp"
+#include "native_abi.hpp"
 #include "native_apx.hpp"
 #include "native_branch.hpp"
 #include "native_conditions.hpp"
@@ -297,7 +298,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
               std::size_t budget, bool contiguous, bool recover_switches = true, bool listing_only = false,
               TransferView view=TransferView::Full,const ExceptionPaths *cleanups=nullptr,
               std::span<const std::uint32_t> entries={},SplitLandingPads *split=nullptr,
-              std::optional<unsigned> input_tables={},LocalBody input_kind=LocalBody::Direct) {
+              std::optional<unsigned> input_tables={},LocalBody input_kind=LocalBody::Direct,
+              const SwitchInput *audit=nullptr) {
     Code code;
     if (bytes.empty())
         return code;
@@ -348,12 +350,14 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     bool indirect=false, reached_entry=false;
     std::size_t proof_work=0;
     std::size_t first_walk=0;
-    SwitchFacts facts(SwitchFacts::Scope::Function);
+    SwitchFacts facts(audit ? SwitchFacts::Scope::Scratch : SwitchFacts::Scope::Function);
+    facts.input=audit;
     std::vector<std::uint32_t> deferred;
     auto resolve_switch = [&](std::uint32_t jump) {
         if (input_tables && code.switches.size()>=*input_tables) return false;
         const auto span=regions.locate(jump);
         const bool local=span==regions.initial;
+        if (audit && (!local || !audit->work)) return false;
         const bool nested=input_kind==LocalBody::Nested;
         const auto projection=nested ? SwitchView::Destinations : SwitchView::Inputs;
         auto table=switch_at(image,jump,span.first,span.second,[&](auto ip) {
@@ -365,7 +369,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             return 0u;
         },input_tables ? projection : SwitchView::Cases,&code.switches,
             local && !input_tables ? &facts : nullptr);
-        if (!table) return false;
+        if (!table || (audit && !input_switch_local(*table,span.first,span.second,false))) return false;
         if (input_tables) {
             if (!input_switch_local(*table,span.first,span.second,nested) || table->distinct_targets>budget)
                 return false;
@@ -406,7 +410,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 if (occupied == 2) conflict(marks,ip,at,0);
                 break;
             }
-            if (code.ops.size() == budget) {
+            if (code.ops.size() == budget || (audit && !audit->take())) {
                 if (!code.partial.empty()) code.partial+=", ";
                 code.partial+=budget==4096 ? "4096-instruction budget" :
                     "control-flow instruction budget ("+std::to_string(budget)+")";
@@ -429,6 +433,11 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             if (op.flow==Flow::Call && (!input_tables || cleanups)) {
                 if (!input_tables)
                     op.no_return=exit_calls.stops(op.ip,op.target==missing ? std::nullopt : std::optional{op.target});
+                if (audit && ((op.target>r.start && op.target<regions.initial.second) ||
+                              (audit->gpr<16 && op.target==missing && !op.no_return))) {
+                    issue("unknown call entry");
+                    break;
+                }
                 if (cleanups) {
                     auto *row=split && !local ? &split->row(image,span) : nullptr;
                     auto &calls=row ? row->calls : primary;
@@ -489,7 +498,10 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         // and the edges-only view can supply different transfer facts.
         if (todo.empty() && !first_walk) first_walk=code.ops.size();
         if (todo.empty() && code.ops.size()<budget && !deferred.empty()) std::erase_if(deferred,resolve_switch);
-        if (todo.empty() && indirect && recover_switches && !input_tables && !overlap && !code.resume) {
+        // An input audit admits only validated physical tables. Inferred
+        // transfers and provisional roots cannot complete its graph.
+        if (todo.empty() && audit && !deferred.empty()) issue("unresolved indirect jump");
+        if (todo.empty() && indirect && recover_switches && !input_tables && !audit && !overlap && !code.resume) {
             order();
             if (proof_work>=std::max<std::size_t>(32768,2*budget)) {
                 issue("indirect control-flow work limit");
@@ -513,6 +525,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         std::ranges::sort(code.labels);
         return code;
     }
+    if (audit && (overlap || !code.partial.empty())) return code;
     if ((!code.switches.empty() || !code.jumps.empty()) && overlap) {
         std::sort(overlaps.begin(),overlaps.end());
         overlaps.erase(std::unique(overlaps.begin(),overlaps.end()),overlaps.end());
@@ -532,7 +545,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             for (auto target:table.other_local) note_switch_entry(code.switches,target);
         const auto first=r.end && std::ranges::binary_search(code.ops,r.start,{},&Op::ip)
             ? r.start : code.ops.front().ip;
-        code.switch_limited=switch_coverage(image,code.switches,code.partial,first,code.ops.back().ip) &&
+        code.switch_limited=switch_coverage(image,code.switches,code.partial,first,code.ops.back().ip,{},audit) &&
                             image.is_elf();
     }
     // A fall-through at the inferred boundary must not stop discovery of
@@ -5134,6 +5147,25 @@ FlowListing discover_local_body(const Image &image,FlowRange range,unsigned budg
     const auto bytes=extent(image,range,0);
     return discover(image,range,bytes,{},budget,image.contiguous_code(range.start,bytes.size()),
                     input_tables!=0,false,TransferView::Edges,cleanups,{},nullptr,input_tables,kind);
+}
+
+bool close_input_tables(const Image &image,FlowListing &out,std::uint32_t start,std::uint32_t end,
+                        unsigned gpr,std::uint32_t maximum,unsigned &work) {
+    if (!work || end<=start || image.function_range(start)!=std::pair{start,end}) return false;
+    if (gpr!=UINT32_MAX && (abi_at(image,start).id!=AbiId::Win64 || win64_abi.ordinal(gpr)<0))
+        return false;
+    const SwitchInput input{gpr,maximum,work};
+    const FlowRange range{start,end};
+    const auto bytes=extent(image,range,0);
+    auto body=discover(image,range,bytes,{},work,image.contiguous_code(start,bytes.size()),
+                       true,false,TransferView::Edges,nullptr,{},nullptr,{},LocalBody::Direct,&input);
+    if (body.ops.empty() || body.ops.front().ip!=start || body.ops.back().ip>=end ||
+        !body.partial.empty() || body.resume || body.overlapping || body.malformed || body.truncated ||
+        body.apx || !body.call_entries.empty() || body.switches.empty()) return false;
+    for (const auto &[ip,table]:body.switches)
+        if (!table.indexed_cases() || !input_switch_local(table,start,end,true)) return false;
+    out=std::move(body);
+    return true;
 }
 
 FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths *cleanups) {

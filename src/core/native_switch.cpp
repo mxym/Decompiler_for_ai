@@ -1739,6 +1739,10 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
                                    bool *proposed,SwitchFacts *facts) {
     const auto &image=source.image;
     const auto start=source.start;
+    const auto *audit=facts ? facts->input : nullptr;
+    const auto base_proof=[&](std::uint32_t load,unsigned reg,bool helpers=false) {
+        return switch_base(image,start,end,load,reg,known,helpers,audit);
+    };
     if (w.empty() || (w.size()<=2 && !pointer_load(w.back().address_width,w.back().a))) return {};
     const bool closing=view==SwitchView::Closure;
     const bool inputs=view==SwitchView::Inputs;
@@ -1833,7 +1837,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
                 base==mem.mem.base && w.writer(add,base)<0 &&
                 (m.base==base || (m.scale==1 && m.index==base))) {
                 if (view==SwitchView::Local) return {};
-                shared_origin=switch_base(image,start,end,lookup.ip,ZydisRegisterGetId(base),known);
+                shared_origin=base_proof(lookup.ip,ZydisRegisterGetId(base));
                 remap=shared_origin;
                 selector=m.base==base ? m.index : m.base;
             }
@@ -1944,13 +1948,18 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
     const auto *write=index.definition<0 ? nullptr : &w[index.definition];
     const bool outside=w.front().ip>start;
     const bool unguarded=relative_table && guard<0;
-    const bool detached=relative32 && guard<0 && outside && !write && local_base &&
+    // For a call-scoped range the proof belongs to the complete CFG,
+    // including all recursive edges and sibling dispatches. A detached
+    // local suffix cannot validate or export the entry assumption.
+    const bool entered=audit && audit->gpr<16 && unguarded &&
+        !masked && !write && outside && usable_base;
+    const bool detached=!entered && relative32 && guard<0 && outside && !write && local_base &&
         (base_write==0 || index.mask==UINT32_MAX);
-    const bool incoming=unguarded && outside && local_base && base_write>0 && index.mask==UINT64_MAX &&
+    const bool incoming=!entered && unguarded && outside && local_base && base_write>0 && index.mask==UINT64_MAX &&
         (!write || (write->m==ZYDIS_MNEMONIC_DEC && reg(write->a,64)));
     const bool split_pointer=fixed && guard<0 && !remap && outside && !write && (!masked || copied_byte);
     const bool split_byte=unguarded && outside && copied_byte && base_write<0;
-    const bool split_load=unguarded && !load && base_write<0 && !write && v.ip>start;
+    const bool split_load=!entered && unguarded && !load && base_write<0 && !write && v.ip>start;
     // A detached JA or JAE supplies neither a range nor a default.
     const bool split_guard=relative_table && guard==0 && outside && upper &&
         !write && index.mask && load>=1 && usable_base;
@@ -1996,7 +2005,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
         // The shared snapshot contains maxima and bases, not the taken
         // edge witnessing a bound on a detached copy or load.
         auto result=switch_bound(image,start,end,bound_ip,w[jump].ip,lookup.index,lookup.base,targets,known,probe,checked,
-                                 (closing || field_proof || (relative_table && !copied_byte && !split_load)) ? facts : nullptr,field_limit);
+                                 (closing || field_proof || audit || (relative_table && !copied_byte && !split_load)) ? facts : nullptr,field_limit);
         if (targets.size()<=256)
             source.queries.push_back({lookup,w[jump].ip,probe,field_limit,checked,
                                {targets.begin(),targets.end()},result});
@@ -2030,7 +2039,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
     if (!computed && (shifted || detached || state_loop || normalized || split_guard ||
                       split_pointer || split_byte || split_load))
         computed=bounds({},needs_bound_proof);
-    if (split_load && !computed && !inputs && !closing &&
+    if (split_load && !computed && !inputs && !closing && !audit &&
         (view==SwitchView::Destinations || (known && view==SwitchView::Cases))) {
         labels_only=true;
         computed=bounds({});
@@ -2069,12 +2078,12 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
     const bool split_domain=!remap && !fixed && (pointers || (relative32 && !same_base)) &&
         (address>=0 || image.is_elf() || base_write<0) && view!=SwitchView::Local;
     bool through_cfg=false;
-    if (split_domain && !computed && !masked) {
+    if ((split_domain || entered) && !computed && !masked) {
         const bool narrow=guard_cmp && reg(guard_cmp->a) && guard_cmp->a.size<64 &&
             (index.mask&~low(guard_cmp->a.size))!=0;
         if (guard<0 || narrow || base_write<0) {
             const auto proof=bounds({});
-            if (proof && proof->maximum && proof->maximum<65536 && !proof->sparse) {
+            if (proof && proof->maximum && proof->maximum<65536 && !proof->sparse && (!entered || proof->dense)) {
                 computed=proof;
                 through_cfg=true;
                 first=selector_ip=bound_ip;
@@ -2216,7 +2225,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
                     // possible alias. Use one guarded path to locate
                     // labels only, never to install a switch. Slot zero
                     // must independently reproduce the guard destination.
-                    if (!computed && count>=3 && upper_guard(branch.m) && !inputs && !closing &&
+                    if (!computed && count>=3 && upper_guard(branch.m) && !inputs && !closing && !audit &&
                         (view==SwitchView::Destinations || (known && view==SwitchView::Cases))) {
                         labels_only=true;
                         computed=bounds({},true,checked);
@@ -2332,7 +2341,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
         for (const auto &[ip,t]:*known) if (t.prefix && t.loop && t.loop->base==reg &&
                 t.pointer_slots<count && t.pointer_slots==t.targets.size() &&
                 std::int64_t(t.loop->address)+mem.mem.disp.value==t.pointer_base) {
-            const auto at=switch_base(image,start,end,v.ip,reg,known);
+            const auto at=base_proof(v.ip,reg);
             if (!at || *at!=t.loop->address) return {};
             table_base=*at;
             prior_slots=&t;
@@ -2360,7 +2369,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
     bool inherited_table=false;
     if (!table_base && masked_pointer && known && !known->empty()) {
         if (lookup.base>=16) return {};
-        const auto at=switch_base(image,start,end,bound_ip,lookup.base,known,!image.go_code(v.ip));
+        const auto at=base_proof(bound_ip,lookup.base,!image.go_code(v.ip));
         if (at) {
             const auto site=std::int64_t(*at)+mem.mem.disp.value;
             for (const auto &[ip,t]:*known) {
@@ -2379,9 +2388,9 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
         // A loop-invariant LEA may be in a different block, even behind
         // another switch. The local CMP/extension proof covers the index.
         // Keep the base provisional until all case back edges are known.
-        table_base=switch_base(image,start,end,v.ip,ZydisRegisterGetId(base),known);
+        table_base=base_proof(v.ip,ZydisRegisterGetId(base));
         if (!table_base && !nonvolatile_gpr(base,image.sysv_abi()) && !image.go_code(v.ip)) {
-            table_base=switch_base(image,start,end,v.ip,ZydisRegisterGetId(base),known,true);
+            table_base=base_proof(v.ip,ZydisRegisterGetId(base),true);
             carried=true;
         }
     }
@@ -2394,7 +2403,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
     const bool inherited_origin=relative32 && !same_base && !fixed && !remap &&
         otherwise && view!=SwitchView::Local && !scheduled_update;
     if (!anchor && (through_cfg || inherited_origin) && w.writer(add,base)<0) {
-        anchor=switch_base(image,start,end,w[add].ip,ZydisRegisterGetId(base),known);
+        anchor=base_proof(w[add].ip,ZydisRegisterGetId(base));
         through_cfg=true;
     }
     if (!anchor || (scheduled_update && !same_base && *anchor!=*table_base)) return {};
@@ -2423,7 +2432,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
             if (!local_base || w[base_write].ip!=first ||
                 (!rva_table && !nonvolatile_gpr(base,image.sysv_abi())) ||
                 !std::ranges::any_of(w,[&](const auto &op){return op.ip==*otherwise;})) return {};
-            const auto checked=switch_base(image,start,end,v.ip,ZydisRegisterGetId(base),known);
+            const auto checked=base_proof(v.ip,ZydisRegisterGetId(base));
             if (!checked || *checked!=*table_base) return {};
         }
     }
@@ -2448,6 +2457,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
         return slot;
     };
     if (view==SwitchView::Local && count>256) return {};
+    if (audit && !audit->take(count)) return {};
     unsigned slots=count;
     if (remap) {
         if (!readable(*remap,stride*count)) return {};
@@ -2693,7 +2703,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
         // the table. A back edge may reload the saved selector across a
         // possible alias. Retain only the initial paths in the local view.
         // Full closure and reverse jump edges never use the spill trial.
-        if (!closed && !computed->partial && separate && !paired && !first_target && stack_reader<0 && relative32 &&
+        if (!closed && !audit && !computed->partial && separate && !paired && !first_target && stack_reader<0 && relative32 &&
             possible_spill_loop(image,start,end,w[jump].ip,out,known)) {
             out.partial_paths=true;
             break;
@@ -2725,7 +2735,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
             (reload && closed->maximum>=index.mask)) return {};
         done=count;
         count=slots=closed->maximum+1;
-        if (!readable(table,width*slots)) return {};
+        if ((audit && !audit->take(count-done)) || !readable(table,width*slots)) return {};
     }
     if (!remap) {
         out.backing=static_cast<std::uint32_t>(table);
@@ -2738,7 +2748,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
     }
     // Sibling dispatches can provide the missing edges. Check all
     // their table reads together before publishing a count.
-    if ((incoming || scheduled_bound || retry_arms || pending_mask) && out.partial_paths && !closing) {
+    if ((incoming || scheduled_bound || retry_arms || pending_mask) && out.partial_paths && !closing && !audit) {
         if (!out.loop || !closed_switch_loop(image,start,w[jump].ip,out,facts)) return {};
         out.partial_paths=false;
     }
@@ -3026,10 +3036,11 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     const auto local=sequence.subspan(first);
     if (local.empty()) return {};
     const ConditionalSlots fallback{image,local,ips,{start,end},view,known,source};
-    if (pushed_constant) return fallback.relative();
+    const bool audit=facts && facts->input;
+    if (pushed_constant) return audit ? std::nullopt : fallback.relative();
     if (frame_slot(local.back().a,local.back().address_width) &&
         address_definition(local,static_cast<int>(local.size())-1,local.back().a)<0) {
-        if (view==SwitchView::Local || view==SwitchView::Inputs ||
+        if (audit || view==SwitchView::Local || view==SwitchView::Inputs ||
             (!known && view!=SwitchView::Destinations) || !spilled_jump(local,decoded[ips.size()-1].a)) return {};
         return fallback.relative();
     }
@@ -3040,7 +3051,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     // without assigning the unrelated branch as the switch default.
     if (!result && independent && ips.size()-independent>=5)
         result=prove(sequence.subspan(independent));
-    if (result || view==SwitchView::Local || view==SwitchView::Inputs) return result;
+    if (result || audit || view==SwitchView::Local || view==SwitchView::Inputs) return result;
     return reg(local.back().a,64) ? fallback.relative() : fallback.pointers();
 }
 } // namespace dfa::native

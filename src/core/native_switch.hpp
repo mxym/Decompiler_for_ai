@@ -85,13 +85,26 @@ struct SwitchTable {
     // proof anywhere in its suffix, even with non-monotone proof starts.
     std::uint32_t suffix_start=UINT32_MAX;
 };
+// A private input audit is never a source for the function-wide index.
+// An optional caller fact constrains only the low 32 bits at this entry.
+struct SwitchInput {
+    unsigned gpr;
+    std::uint32_t maximum;
+    unsigned &work;
+    bool take(unsigned cost=1) const {
+        if (cost>work) { work=0; return false; }
+        work-=cost;
+        return true;
+    }
+};
 struct FlowInstruction;
 bool keep_closed_dispatch(const Image &,const std::map<std::uint32_t,SwitchTable> &,
                           std::span<const FlowInstruction>,std::span<const std::uint32_t> overlaps);
 // True only if an unproved selector domain is the sole reason for a
 // partial listing. An alternate entry or a missing edge forbids replay.
 bool switch_coverage(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,std::string &partial,
-                     std::uint32_t first,std::uint32_t last,std::span<const std::uint32_t> exits={});
+                     std::uint32_t first,std::uint32_t last,std::span<const std::uint32_t> exits={},
+                     const SwitchInput *input=nullptr);
 
 unsigned relative_preview_slots(const Image &,std::uint32_t after,std::uint32_t end,
                                 std::uint32_t table,unsigned count);
@@ -130,6 +143,7 @@ struct SwitchFacts {
     std::uint32_t version=0;
     enum class Scope { Index, Function, Scratch };
     Scope scope;
+    const SwitchInput *input=nullptr;
     explicit SwitchFacts(Scope scope=Scope::Index);
     void adding(const SwitchTable &table);
     ~SwitchFacts();
@@ -147,7 +161,7 @@ bool possible_spill_loop(const Image &image,std::uint32_t start,std::uint32_t en
                          const SwitchTable &table,const std::map<std::uint32_t,SwitchTable> *known);
 std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,unsigned base,const std::map<std::uint32_t,SwitchTable> *known=nullptr,
-    bool through_helpers=false);
+    bool through_helpers=false,const SwitchInput *input=nullptr);
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
     const std::map<std::uint32_t,SwitchTable> *known=nullptr,bool probe=false,int checked=-1,
@@ -197,6 +211,12 @@ std::optional<SwitchTable> switch_at(const Image &image, std::uint32_t jump, std
     SwitchSequence seq;
     return read_switch(image,switch_window(seq,jump,start,previous),start,end,view,known,facts);
 }
+
+struct FlowListing;
+// gpr==UINT32_MAX requests an unconditional proof. On success the
+// caller owns the listing and must keep it scoped to this input fact.
+bool close_input_tables(const Image &,FlowListing &,std::uint32_t start,std::uint32_t end,
+                        unsigned gpr,std::uint32_t maximum,unsigned &work);
 
 // The ABI walk and the independent read audit must agree on locality.
 // A provisional selector stays private until all entries have been seen.
