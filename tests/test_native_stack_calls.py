@@ -924,6 +924,36 @@ def continuation_and_homes(exe, path):
             assert all("rsp+32]=7" in r for r in rows), rows
 
 
+def joined_submissions(exe, path):
+    # The earlier unplaced write is dead on both paths. Distinct
+    # writers can agree on the slot width but disagree on its value.
+    wild = B("c704dc05000000")
+    other = B("c744242009000000")
+    tail = LEAF[:-1]+B("85c0 7402 ffe3 c3")
+    for left, right in ((FIFTH, other), (other, FIFTH), (FIFTH, FIFTH)):
+        setup = wild+fork(left, right)+REGS
+        rows = view(exe, path, tail, [setup, FIFTH+REGS])
+        expect(rows, [True, True])
+        assert "mem32[rsp+32]" in rows[0], rows
+        assert ("rsp+32]=7" in rows[0]) == (left == right), rows
+        assert "rsp+32]=9" not in rows[0], rows
+
+    for bad in (b"", VIA, B("c644242009"), other+wild,
+                other+B("c644242101"), other+B("ff1500010000")):
+        setup = wild+fork(FIFTH, bad)+REGS
+        rows = view(exe, path, tail, [setup, FIFTH+REGS])
+        assert NAME not in rows[0], rows
+
+    # The only caller cannot close an opaque tail. Even a freshly
+    # written #6 has no independent consumer here.
+    sparse = LEAF[:4]+B("03442438")+tail[4:]
+    for extra in (b"", SIXTH):
+        setup = wild+fork(FIFTH+extra+SEVENTH, other+extra+SEVENTH)+REGS
+        row, = view(exe, path, sparse, [setup])
+        assert NAME not in row and "mem32[rsp+32]" in row and "rsp+48]=11" in row, row
+        assert "rsp+32]=" not in row and "rsp+40]" not in row, row
+
+
 def full_store_width(exe, path):
     # A qword was passed in a stack slot. The original register
     # was reused and the receiver tests only the low dword.
@@ -1015,7 +1045,7 @@ def wide_and_windowed(exe, path):
 
 def main(exe):
     with tempfile.TemporaryDirectory() as tmp:
-        for test in (addresses, joins, overlap, local_ranges, sources, ordinals, entries, folded_setup,
+        for test in (addresses, joins, overlap, local_ranges, sources, ordinals, entries, folded_setup, joined_submissions,
                      agreement, exits, fixed_writes, consumed_lanes, vector_sources, output_copies,
                      entry_allocations, recursive_sources, shared_byte_routes, alias_rows, masked_rows,
                      restored_tails, continuation_and_homes,

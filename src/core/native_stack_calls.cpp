@@ -184,10 +184,12 @@ struct Slot {
     Byte bits=0,source=0,literal=0; // literal is the common low width
     Byte entry=0; // original Win64 ordinal saved without conversion
     bool possible:1=false,used:1=false,mixed:1=false,aliased:1=false,forwarded:1=false,scalar:1=false,same_input:1=false;
+    // Different instructions can submit the same width on all paths.
+    bool staged:1=false;
     bool operator==(const Slot &) const = default;
-    bool exact(unsigned width) const {
-        return bits==width && writer && !mixed && !used && !aliased;
-    }
+    bool matches(unsigned width) const {return bits==width && !mixed && !used && !aliased;}
+    bool exact(unsigned width) const {return writer && matches(width);}
+    bool submitted(unsigned width) const {return staged && matches(width);}
 
     void clobber(bool low=false) {
         const bool prior=possible,alias=aliased;
@@ -196,6 +198,7 @@ struct Slot {
         aliased=alias || low;
     }
     void merge(const Slot &other) {
+        staged&=other.staged;
         possible|=other.possible;
         aliased|=other.aliased;
         forwarded&=other.forwarded;
@@ -762,7 +765,10 @@ struct State {
             entry_sp=offset(entry_sp,-delta);
             frame_base=offset(frame_base,-delta);
             frame_limit=offset(frame_limit,-delta);
-            for (auto &s:stack) s.pointer=offset(s.pointer,-delta);
+            for (auto &s:stack) {
+                s.pointer=offset(s.pointer,-delta);
+                s.staged=false;
+            }
             for (auto &a:address) a=offset(a,-delta);
             address[4]=0;
             room=static_cast<unsigned>(std::clamp(std::int64_t(room)-delta,std::int64_t{0},std::int64_t{ceiling}));
@@ -945,6 +951,9 @@ void State::stack_access(U32 ip,const Ins &ins,const Operand *ops,bool named,uns
                 (v.mem.base!=ZYDIS_REGISTER_RSP && !frame_store);
             if (!ordinary || competing) continue;
             s.bits=static_cast<Byte>(std::min<unsigned>(v.size,64));
+            s.staged=!read && !s.aliased && v.mem.base==ZYDIS_REGISTER_RSP &&
+                at>=int(first) && unsigned(end)<=room && v.size>=32 &&
+                (store==Store::Move || (store==Store::Vector && v.size<=128));
             if (v.size>64) continue;
             s.writer=ip;
             if (ins.operand_count_visible<2) continue;
@@ -2499,11 +2508,13 @@ struct Binding {
         // again, but does not settle the end of an open prototype. A
         // separate caller must establish the same extent in that case.
         open_tail=s.unplaced(use.count) && use.open && !use.declared;
+        const bool joined=at_site && open_tail && complete_group && !use.vectors && !use.floating &&
+            !s.unbounded_store && s.assigned==15 && s.continuous==15 && !s.argument(use.count).possible;
         for (unsigned i=0;i<use.count;++i) {
             const auto &cell=s.argument(i);
             if (!cell.bits || cell.bits<use.stack[i]) return false;
-            if (open_tail && (!cell.writer || cell.mixed || cell.used || !use.stack[i] ||
-                              separate_object(s,use,i))) return false;
+            if (open_tail && (cell.mixed || cell.used || !use.stack[i] || separate_object(s,use,i) ||
+                (!cell.writer && !(joined && cell.submitted(use.stack[i]))))) return false;
             if ((use.dword_records&(1u<<i)) && (cell.bits!=32 || cell.mixed)) return false;
             if (use.gaps&(1u<<i)) {
                 if (cell.mixed || cell.used || !cell.writer || separate_object(s,use,i)) return false;
@@ -2672,9 +2683,10 @@ struct Binding {
     // Never substitute a possible incoming value for a definition
     // lost on a branch or at an intervening call. The entire stack
     // group must consist of distinct, unambiguous submissions.
-    enum class IntegerGroup { Prefix, Caller, Recursion, Demanded };
+    enum class IntegerGroup { Prefix, Caller, Recursion, Demanded, Physical };
     bool integer_group(const State &s,IntegerGroup kind) {
         const bool demanded=kind==IntegerGroup::Demanded;
+        const bool physical=kind==IntegerGroup::Physical;
         const auto n=unsigned(use.count);
         if (!n || n>slots || !s.closed || s.skew || s.room<first+8*n || s.unbounded_store || s.duplicates ||
             use.vectors || use.floating || use.untyped || use.gaps || use.setters ||
@@ -2683,9 +2695,9 @@ struct Binding {
         const unsigned incoming=s.original()&~s.assigned;
         if ((kind==IntegerGroup::Prefix || demanded) &&
             (!incoming || incoming==15 || (incoming&(incoming+1)))) return false;
-        if (kind==IntegerGroup::Recursion) {
-            // A closed entry audit fixes the extent. Require fresh
-            // setters after any earlier possible alias on every arm.
+        if (kind==IntegerGroup::Recursion || physical) {
+            // A closed recursive entry fixes the extent. Physical
+            // evidence leaves it open. Both need fresh stores.
             if (incoming || s.common!=15 || s.recent!=15) return false;
         } else if ((incoming && s.reset) || s.frame_unknown || s.unplaced(n)) return false;
         const auto group=15u^incoming;
@@ -2706,11 +2718,33 @@ struct Binding {
             } else if ((!reg.integer_live && !demanded) || reg.fresh<width || reg.written<32) return false;
         }
         for (unsigned i=0;i<n;++i) {
+            if (physical && !use.stack[i]) continue;
             const auto &cell=s.argument(i);
-            if (!cell.exact(use.stack[i]) || (cell.bits!=32 && cell.bits!=64) ||
-                separate_object(s,use,i)) return false;
+            if ((cell.bits!=32 && cell.bits!=64) || separate_object(s,use,i) ||
+                !(physical ? cell.submitted(use.stack[i]) : cell.exact(use.stack[i]))) return false;
         }
         fresh=group;
+        return true;
+    }
+
+    // A complete group of stores does not close an open prototype.
+    // Publish only physical positions also read before a clobber
+    // in the callee. Missing middle positions remain missing.
+    bool observed_stores(const State &s,const WinEntryReads &reads) {
+        if (!open_tail || !use.stack[0] || use.count>=slots || s.argument(use.count).possible ||
+            !reads.normal || !reads.independent_return || reads.conflict || reads.escaped ||
+            reads.indexed || reads.self_call || reads.returned_storage || reads.floating ||
+            reads.bytes!=reads.needed) return false;
+        for (unsigned i=0;i<4;++i)
+            if (reads.xmm[i] || WinEntryReads::physical_width(reads.gpr[i])!=use.bits[i]) return false;
+        bool joined=false;
+        for (unsigned i=0;i<use.count;++i) {
+            if (reads.bytes[i] && !use.stack[i]) return false;
+            if (WinEntryReads::physical_width(reads.bytes[i])!=use.stack[i]) return false;
+            joined|=use.stack[i] && !s.argument(i).writer;
+        }
+        if (!joined || !integer_group(s,IntegerGroup::Physical)) return false;
+        use.physical=true;
         return true;
     }
 
@@ -2737,6 +2771,7 @@ struct Binding {
         // gone, retain the width of the actual memory operation.
         // Do not change a declared type or a scalar FP lane.
         if (!use.declared) for (unsigned i=0;i<use.count;++i) {
+            if (!use.stack[i]) continue;
             const auto &v=s.argument(i);
             if (!v.mixed && v.bits==64 && v.writer && !v.source && !v.literal &&
                 !(use.floating&(1u<<i)) && !in.promoted_stack[i])
@@ -2766,6 +2801,7 @@ struct Binding {
         Known::PreparedValues values{};
         bool any=false;
         for (unsigned i=0;i<use.count;++i) {
+            if (!use.stack[i]) continue;
             const auto &slot=s.argument(i);
             auto &v=values[i];
             if (slot.literal>=use.stack[i]) {
@@ -4297,7 +4333,14 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
                         carried|=1u<<i;
         }
     }
+    const auto physical=[&] {
+        if (self || !audit || layout.trial || layout.unsupported_vectors ||
+            !binding.observed_stores(s,*audit)) return false;
+        binding.apply(s,layout,call);
+        return true;
+    };
     if (!binding.match(s,layout,carried,!self)) {
+        if (physical()) return true;
         if (self || window || code.windowed || code.overlap || code.fragment || code.inferred ||
             !code.bound || !code.partial.empty() || code.resume_rva || it->second.no_return ||
             it->second.incoming) return false;
@@ -4335,6 +4378,7 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
         const bool exact=binding.holes || binding.open_tail || binding.open_reload || binding.addressed;
         bool longer=false;
         if (!index->accepts(image,target,entry,proof,use.count,exact,longer)) {
+            if (!longer && physical()) return true;
             if (longer || exact || use.physical || use.untyped || use.gaps || use.setters) return false;
             // A complete independent entry walk may account for an
             // operand a shorter trial could not follow. Never ignore

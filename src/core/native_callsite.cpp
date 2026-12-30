@@ -7228,7 +7228,11 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     }
     if (observed && observed->sysv) observed->sysv->append_inputs(joined);
     if (observed && observed->stack[0]) {
-        for (unsigned i=0;i<observed->stack.size() && observed->stack[i];++i) {
+        for (unsigned i=0;i<observed->stack.size();++i) {
+            if (!observed->stack[i]) {
+                if (observed->incomplete) continue;
+                break;
+            }
             if (shown_stack&(1u<<i)) continue;
             if (!joined.empty()) joined+=",";
             if (i<values.size()-4 && !values[4+i].empty()) joined+=values[4+i];
