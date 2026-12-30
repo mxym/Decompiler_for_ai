@@ -349,7 +349,8 @@ def joint_consumers(data):
         shared["table-selector"] = "SelectorInputs"
     # Neither domain can spend the same migration twice. Both have to
     # hand over their worklist, actual joins, visits and successor edges.
-    walk = data.get(filename("transfer_walk.hpp"), "")
+    slots = data.get(filename("transfer_frontier.hpp"), "")
+    walk = data.get(filename("transfer_walk.hpp"), "") + slots
     byte = data.get(filename("byte_dispatch"), "")
     stores = data.get(filename("callback_writes"), "")
     frontier = ("AbiArrivals<State>", "arrivals.offer(slot,ip,s,domain,capacity)",
@@ -361,8 +362,12 @@ def joint_consumers(data):
     if split_jobs:
         frontier += ("TransferFrontier<unsigned> work;", "work.schedule(slot.first)",
                      "return work.run(image,decoded,[&](unsigned id)", "const auto site=locate(active);",
-                     "arrivals.apply(arrivals.rows[work.active],project)",
-                     "const auto step=apply(ip,at);", "step==TransferStep::Done && !resume()")
+                     "arrivals.apply(arrivals.rows[work.active],project)")
+        if slots:
+            frontier += ("return apply(ip,at);", "const auto step=advance(first);",
+                         "first=step==TransferStep::Done;", "if (first && !resume()) return true;")
+        else:
+            frontier += ("const auto step=apply(ip,at);", "step==TransferStep::Done && !resume()")
     else:
         frontier += ("arrivals.apply(arrivals.rows[id],project)", "trace(ip,state,offer)")
     byte_use = ("graph.run(cache->sites,decode)", "transfer_walk(image,start,end,State{},*this,65536,&decode)",
@@ -545,15 +550,27 @@ def joint_consumers(data):
         ("TransferPaths::table_inputs(", "TransferPaths::successor_rows("),
         ("TransferPaths::stores(", "TransferPaths::stack_inputs("),
         ("TransferTargets TransferPaths::resolve(", "} // namespace dfa::native::xref"))]
-    arrival = ("class ProofQueue {", "flags&=~p.flags;", "if (size==limit) return false;",
+    cap = "if (size==limit || rank>=PerIP) return false;" if slots else "if (size==limit) return false;"
+    arrival = ("class ProofQueue {", "flags&=~p.flags;", cap,
                "TransferPaths::proof_inputs(", "paths_to(image,point.ip,out,*guards,visit)",
                "step(ProofEdge{", "flags=forget(flags,changed);", "TransferDecode::once(bytes,local)")
     obsolete = ("class TraceQueue", "std::vector<Point> queue;", "std::array<Point,160> queue;",
                 "const auto &[at,required,wanted,current,link]=queue[cursor]")
-    if (all(w in reverse for w in arrival) and not any(w in reverse for w in obsolete)
+    if (all(w in reverse + slots for w in arrival) and not any(w in reverse for w in obsolete)
             and all(all(w in body for w in ("ProofQueue<", "queue.offer(", "queue.next()", "proof_inputs(image,"))
                     and "written_flags(image," not in body for body in consumers)):
         shared["address-proofs"] = "ProofQueue+TransferPaths"
+    # A coroutine frame has its own semantic projection. Its former page
+    # allocator, visited chain, priority stacks and trace loop must be gone.
+    resume = data.get(filename("resume"), "")
+    retired = ("unsigned queued=", "std::array<const Point *", "pages[queued/", "while (active && left",
+               "std::countr_zero(active)", "while (left && budget)")
+    ranked = ("points.reset();", "points.admit<64>", "return p.frame==f;", "work.schedule(points.size,",
+              "work.drive([&](bool first)", "const auto &point=points[work.active];", "f=point.frame;")
+    if (slots and "address-proofs" in shared and "returned-base" in shared
+            and "pending[Levels==1 ? 0 : std::countr_zero(ready)]" in slots
+            and all(w in resume for w in ranked) and not any(w in resume for w in retired)):
+        shared["resume-state"] = "ProofQueue+TransferFrontier"
     return shared
 
 

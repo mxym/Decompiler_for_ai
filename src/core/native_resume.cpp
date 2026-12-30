@@ -5,6 +5,7 @@
 #include "native_function.hpp"
 #include "native_xref_indirect.hpp"
 #include "native_noreturn.hpp"
+#include "native_transfer_frontier.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -226,15 +227,10 @@ class ResumeWalk {
     const ResumeSite site;
     NoReturnCalls exits;
     Frame entry;
-    // Keep queued frames at fixed addresses. Each page is reused for the
-    // next arm, without reallocating per instruction or copying old frames.
-    struct Point {
-        Word ip;
-        const Point *older,*next;
-        Frame frame;
-    };
-    static constexpr unsigned page_size=64, max_points=2048;
-    std::array<std::vector<Point>,max_points/page_size> pages;
+    struct Point { Word ip; std::uint16_t link; Frame frame; };
+    // Retain the stable pages between arms, never their reached states.
+    xref::ProofQueue<Point,2048,0,512,64> points;
+    xref::TransferFrontier<unsigned,64> work;
     Location slot;
     unsigned width=0;
     std::map<Word,Step> steps;
@@ -894,39 +890,18 @@ public:
     Row trace(Word start,Word index,bool proof=false,const Row::Write *retained=nullptr,
               const FlowListing *expand=nullptr) {
         Row result;
-        // Visit a first route to every pending block before spending
-        // the row's budget on the second (or 64th) context of a loop.
-        std::array<const Point *,64> pending{};
-        Wide active=0;
-        std::array<const Point *,512> visited{};
-        unsigned queued=0;
+        using Route=xref::TransferStep;
+        points.reset();
+        work.clear();
         auto enqueue=[&](Word ip,const Frame &f) {
-            if (ip<site.function.first || ip>=site.function.second) {
-                result.incomplete=true;
-                return;
-            }
-            // The bucket can contain several PCs. Both address and all
-            // control facts must match for a previously visited state.
-            auto &head=visited[(ip*2654435761u)>>23];
-            unsigned id=0;
-            for (auto p=head;p;p=p->older) if (p->ip==ip) {
-                if (p->frame==f) return;
-                ++id;
-            }
-            if (id>=pending.size() || queued>=max_points) {
-                result.incomplete=true;
-                return;
-            }
-            const auto priority=expand && id && !short_return(ip) ? id : 0u;
-            auto &page=pages[queued/page_size];
-            if (queued%page_size==0) {
-                page.clear();
-                page.reserve(page_size);
-            }
-            ++queued;
-            const auto &point=page.emplace_back(ip,head,pending[priority],f);
-            head=pending[priority]=&point;
-            active|=Wide{1}<<priority;
+            // Exhaust first visits before a repeated loop consumes the
+            // arm's budget. A hash collision must never change that rank.
+            if (ip<site.function.first || ip>=site.function.second ||
+                !points.admit<64>(ip,(ip*2654435761u)>>23,[&](const Point &p){return p.frame==f;},
+                    [&](auto head,unsigned rank) {
+                        work.schedule(points.size,expand && rank && !short_return(ip) ? rank : 0u);
+                        return Point{ip,head,f};
+                    })) result.incomplete=true;
         };
         auto initial=entry;
         // The physical arm is conditional on this selector. A repeated
@@ -944,95 +919,97 @@ public:
         for (auto &cell:initial.saved) bind(cell.value);
         enqueue(first_test ? first_test : start,initial);
         unsigned left=8192;
-        while (active && left && budget && !conflict) {
-            auto &stack=pending[std::countr_zero(active)];
-            auto ip=stack->ip;
-            auto f=stack->frame;
-            stack=stack->next;
-            if (!stack) active&=active-1;
-            while (left && budget) {
-                --left;
-                --budget;
-                if (first_test ? ip<first_test : ip<=site.jump) { result.incomplete=true;break; }
-                const auto *s=at(ip);
-                if (!s) {result.incomplete=true;break;}
-                if (s->category==ZYDIS_CATEGORY_RET) {
-                    if (f.if_saved!=UINT64_MAX && std::ranges::find(result.if_saved,f.if_saved)==result.if_saved.end())
-                        result.if_saved.push_back(static_cast<Word>(f.if_saved));
-                    if (f.buffer>=0 && (f.parts!=3 || f.regs[0].address()!=Location{f.buffer,0})) {
-                        result.returned=true;
-                        break;
-                    }
-                    if (f.written==missing) result.returned=true;
-                    else if (!f.state.known(width)) result.unknown=true;
-                    else {
-                        result.separate|=f.buffer>=0;
-                        const auto value=static_cast<Word>(f.state.number);
-                        if (std::ranges::none_of(result.writes,[&](const auto &x){
-                                return x.ip==f.written && x.value==value &&
-                                       (proof || (x.other==f.recent && x.content==f.content));}))
-                            result.writes.push_back({f.written,value,f.recent,f.content});
-                    }
-                    break;
-                }
-                if (!proof && s->category==ZYDIS_CATEGORY_CALL &&
-                    std::ranges::none_of(result.calls,[&](auto x){return x.site==ip;}))
-                    result.calls.push_back({ip,s->target});
-                if (s->stops || (!proof && s->category==ZYDIS_CATEGORY_CALL && ends_in_trap(s->target))) {
-                    result.trapped=true;
-                    break;
-                }
-                if (s->category==ZYDIS_CATEGORY_UNCOND_BR || s->category==ZYDIS_CATEGORY_COND_BR) {
-                    const auto r=reg(s->a);
-                    auto target=s->target;
-                    if (target==missing && r>=0 && f.regs[r].kind==Value::Target) {
-                        const auto &value=f.regs[r];
-                        if (!value.member_bits) target=static_cast<Word>(value.number);
-                        else if (!proof && result.nested.size()<16)
-                            result.nested.push_back({ip,value.location(),value.member_bits});
-                    }
-                    if (target==missing) {
-                        const auto *choices=expand && !proof && r>=0 && s->category==ZYDIS_CATEGORY_UNCOND_BR &&
-                            (f.regs[r].kind==Value::Target || f.regs[r].kind==Value::TableTarget) ?
-                            inner(*expand,ip,s->next,static_cast<Word>(f.regs[r].number)) : nullptr;
-                        if (choices) {
-                            if (std::ranges::find(result.via,ip)==result.via.end()) result.via.push_back(ip);
-                            for (auto dest:*choices) enqueue(dest,f);
-                        } else if (std::ranges::find(result.jumps,ip)==result.jumps.end()) result.jumps.push_back(ip);
-                    } else if (!s->condition) enqueue(target,f);
-                    else {
-                        const auto possible=f.flags;
-                        f.flags&=s->condition;
-                        if (f.flags) enqueue(target,f);
-                        f.flags=possible&~s->condition;
-                        if (!f.flags) break;
-                    }
-                    if (s->category==ZYDIS_CATEGORY_UNCOND_BR) break;
-                }
-                if (!proof && s->op==ZYDIS_MNEMONIC_MOV && s->a.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                    s->a.mem.index!=ZYDIS_REGISTER_NONE) {
-                    if (const auto next=fill(f,*s,ip)) {ip=next;continue;}
-                }
-                if (two_results(*s,f)) {
-                    // CMOV takes its alternate when false, SETcc when true.
-                    const auto alternate=s->category==ZYDIS_CATEGORY_CMOV ? ~s->condition : s->condition;
-                    if (!s->condition || (f.flags&alternate)) {
-                        auto other=f;
-                        if (s->condition) other.flags&=alternate;
-                        apply(other,*s,ip,true);
-                        enqueue(s->next,other);
-                    }
-                    if (s->condition) f.flags&=~alternate;
-                    if (!f.flags) break;
-                }
-                apply(f,*s,ip,false,!proof);
-                ip=s->next;
-                if (expand && s->category==ZYDIS_CATEGORY_CALL) {
-                    enqueue(ip,f);
-                    break;
-                }
+        Word ip=missing;
+        auto &f=initial;
+        if (work.resume()) work.drive([&](bool first) {
+            if (!left || !budget || (first && conflict)) return Route::Reject;
+            if (first) {
+                const auto &point=points[work.active];
+                ip=point.ip;
+                f=point.frame;
             }
-        }
+            --left;
+            --budget;
+            if (first_test ? ip<first_test : ip<=site.jump) { result.incomplete=true;return Route::Done; }
+            const auto *s=at(ip);
+            if (!s) {result.incomplete=true;return Route::Done;}
+            if (s->category==ZYDIS_CATEGORY_RET) {
+                if (f.if_saved!=UINT64_MAX && std::ranges::find(result.if_saved,f.if_saved)==result.if_saved.end())
+                    result.if_saved.push_back(static_cast<Word>(f.if_saved));
+                if (f.buffer>=0 && (f.parts!=3 || f.regs[0].address()!=Location{f.buffer,0})) {
+                    result.returned=true;
+                    return Route::Done;
+                }
+                if (f.written==missing) result.returned=true;
+                else if (!f.state.known(width)) result.unknown=true;
+                else {
+                    result.separate|=f.buffer>=0;
+                    const auto value=static_cast<Word>(f.state.number);
+                    if (std::ranges::none_of(result.writes,[&](const auto &x){
+                            return x.ip==f.written && x.value==value &&
+                                   (proof || (x.other==f.recent && x.content==f.content));}))
+                        result.writes.push_back({f.written,value,f.recent,f.content});
+                }
+                return Route::Done;
+            }
+            if (!proof && s->category==ZYDIS_CATEGORY_CALL &&
+                std::ranges::none_of(result.calls,[&](auto x){return x.site==ip;}))
+                result.calls.push_back({ip,s->target});
+            if (s->stops || (!proof && s->category==ZYDIS_CATEGORY_CALL && ends_in_trap(s->target))) {
+                result.trapped=true;
+                return Route::Done;
+            }
+            if (s->category==ZYDIS_CATEGORY_UNCOND_BR || s->category==ZYDIS_CATEGORY_COND_BR) {
+                const auto r=reg(s->a);
+                auto target=s->target;
+                if (target==missing && r>=0 && f.regs[r].kind==Value::Target) {
+                    const auto &value=f.regs[r];
+                    if (!value.member_bits) target=static_cast<Word>(value.number);
+                    else if (!proof && result.nested.size()<16)
+                        result.nested.push_back({ip,value.location(),value.member_bits});
+                }
+                if (target==missing) {
+                    const auto *choices=expand && !proof && r>=0 && s->category==ZYDIS_CATEGORY_UNCOND_BR &&
+                        (f.regs[r].kind==Value::Target || f.regs[r].kind==Value::TableTarget) ?
+                        inner(*expand,ip,s->next,static_cast<Word>(f.regs[r].number)) : nullptr;
+                    if (choices) {
+                        if (std::ranges::find(result.via,ip)==result.via.end()) result.via.push_back(ip);
+                        for (auto dest:*choices) enqueue(dest,f);
+                    } else if (std::ranges::find(result.jumps,ip)==result.jumps.end()) result.jumps.push_back(ip);
+                } else if (!s->condition) enqueue(target,f);
+                else {
+                    const auto possible=f.flags;
+                    f.flags&=s->condition;
+                    if (f.flags) enqueue(target,f);
+                    f.flags=possible&~s->condition;
+                    if (!f.flags) return Route::Done;
+                }
+                if (s->category==ZYDIS_CATEGORY_UNCOND_BR) return Route::Done;
+            }
+            if (!proof && s->op==ZYDIS_MNEMONIC_MOV && s->a.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                s->a.mem.index!=ZYDIS_REGISTER_NONE) {
+                if (const auto next=fill(f,*s,ip)) {ip=next;return Route::Advance;}
+            }
+            if (two_results(*s,f)) {
+                // CMOV takes its alternate when false, SETcc when true.
+                const auto alternate=s->category==ZYDIS_CATEGORY_CMOV ? ~s->condition : s->condition;
+                if (!s->condition || (f.flags&alternate)) {
+                    auto other=f;
+                    if (s->condition) other.flags&=alternate;
+                    apply(other,*s,ip,true);
+                    enqueue(s->next,other);
+                }
+                if (s->condition) f.flags&=~alternate;
+                if (!f.flags) return Route::Done;
+            }
+            apply(f,*s,ip,false,!proof);
+            ip=s->next;
+            if (expand && s->category==ZYDIS_CATEGORY_CALL) {
+                enqueue(ip,f);
+                return Route::Done;
+            }
+            return Route::Advance;
+        });
         result.incomplete|=!left || !budget || conflict;
         return result;
     }

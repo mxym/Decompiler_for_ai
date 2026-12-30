@@ -1,52 +1,9 @@
 #pragma once
 #include "native_abi_inputs.hpp"
-#include "native_xref_flow.hpp"
+#include "native_transfer_frontier.hpp"
 
 namespace dfa::native::xref {
 enum class TransferView { Branches,Fallthrough };
-enum class TransferStep { Advance, Done, Reject };
-struct TransferSite { std::uint32_t ip,begin,end; };
-
-// A graph job names a merged arrival. A split witness carries its own
-// registers and call frames. Both visit one instruction at a time, in
-// stable depth-first order, including visits served by the decoder cache.
-template<class Job>
-class TransferFrontier {
-    std::vector<Job> pending;
-public:
-    Job active{};
-    Job &schedule(const Job &job) { return pending.emplace_back(job); }
-    bool empty() const { return pending.empty(); }
-    bool resume() {
-        if (empty()) return false;
-        active=std::move(pending.back());
-        pending.pop_back();
-        return true;
-    }
-
-    // Locate charges the active job before any decode. The domain
-    // decides whether a failed read also rules out pending witnesses.
-    template<unsigned Budget=0,class Locate,class Apply>
-    bool run(const Image &image,TransferDecode *decoded,Locate locate,Apply apply) {
-        unsigned left=Budget;
-        for (;;) {
-            if constexpr (Budget) if (!left--) return false;
-            const auto site=locate(active);
-            if (!site) return false;
-            const auto [ip,begin,end]=*site;
-            TransferDecode::Data scratch;
-            const TransferDecode::Data *at=nullptr;
-            if (ip>=begin && ip<end) {
-                at=decoded ? decoded->read(ip,image.at(ip,true),scratch) :
-                             TransferDecode::once(image.at(ip,true),scratch);
-                if (at && (!at->ins.length || at->ins.length>end-ip)) at=nullptr;
-            }
-            const auto step=apply(ip,at);
-            if (step==TransferStep::Reject) return false;
-            if (step==TransferStep::Done && !resume()) return true;
-        }
-    }
-};
 
 // Resolve the optional domain hook with the offer type known.
 template<class Domain,class State,class Offer>

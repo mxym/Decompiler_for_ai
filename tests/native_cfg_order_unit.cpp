@@ -6,6 +6,7 @@
 #include "native_input_ssa.hpp"
 #include "native_known_facts.hpp"
 #include "native_value_flags.hpp"
+#include "native_transfer_frontier.hpp"
 #include "native_guard_range.hpp"
 #include "native_micro_ir.hpp"
 #include "native_abi_summary.hpp"
@@ -26,6 +27,48 @@ using Graph=std::array<unsigned,count>;
 
 void require(bool value,const char *what) {
     if (!value) throw std::runtime_error(what);
+}
+
+void transfer_arrivals() {
+    using namespace dfa::native::xref;
+    struct Point {unsigned ip,flags,value; std::uint16_t link;};
+    // All addresses collide. The per-IP limit counts only distinct
+    // payloads of that IP. Reset must drop collision chains, including
+    // ones whose storage is reused on a later projection.
+    ProofQueue<Point,9,0,1,2> q;
+    TransferFrontier<unsigned,64> tasks;
+    for (unsigned round=0;round<4;++round) {
+        q.reset();
+        tasks.clear();
+        auto add=[&](unsigned ip,unsigned value) {
+            return q.admit<2>(ip,0,[&](const Point &p){return p.value==value;},
+                [&](auto head,unsigned rank) {
+                    tasks.schedule(q.size,rank*63);
+                    return Point{ip,UINT32_MAX,value,head};
+                });
+        };
+        for (unsigned ip=0;ip<4;++ip) {
+            require(add(ip,round) && add(ip,round+1) && add(ip,round),"duplicate at rank boundary");
+            require(!add(ip,round+2),"per-address context limit");
+        }
+        require(add(9,0) && !add(10,0) && add(0,round) && q.size==9,"full frontier");
+        constexpr std::array order{8u,6u,4u,2u,0u,7u,5u,3u,1u};
+        unsigned pos=0;
+        require(tasks.resume() && tasks.drive([&](bool first) {
+            require(pos<order.size() && tasks.active==order[pos],"priority order");
+            if (first) return TransferStep::Advance;
+            ++pos;
+            return TransferStep::Done;
+        }) && pos==order.size() && tasks.empty(),"priority drain");
+        tasks.schedule(0,63);
+    }
+    q.reset();
+    auto add=[&](unsigned flags) {
+        return q.offer(10,flags,0,[](const Point &,unsigned){return true;},
+                       [](unsigned bits,auto link){return Point{10,bits,0,link};});
+    };
+    require(add(5) && add(6) && add(7) && q.size==2,"masked alternatives");
+    require(q.next()->flags==5 && q.next()->flags==2 && !q.next(),"masked visit order");
 }
 
 void compact_coordinates() {
@@ -833,6 +876,7 @@ void partition() {
 int main() {
     try {
         compact_coordinates();
+        transfer_arrivals();
         value_domains();
         arithmetic_states();
         integer_predicates();

@@ -1,6 +1,7 @@
 #include "native_conditions.hpp"
 #include "native_callback_lanes.hpp"
 #include "native_xref_flow.hpp"
+#include "native_transfer_frontier.hpp"
 #include "native_xref_request.hpp"
 #include "native_pointer_returns.hpp"
 #include "native_dispatch_targets.hpp"
@@ -290,59 +291,6 @@ struct State {
     PointerSource source;
     AddressPath path;
     std::uint16_t link;
-};
-
-// Reverse xref proofs share a stable FIFO. Only previously unseen flag
-// alternatives for the same (IP, payload) enter the worklist. Payloads
-// supply equivalence, never storage, iteration order or the path budget.
-// References stay valid when an edge allocates another page.
-template<class Point,unsigned Max,unsigned Inline,unsigned Heads>
-class ProofQueue {
-    static_assert(std::is_trivially_destructible_v<Point> && Inline<=Max && Max<=UINT16_MAX);
-    static constexpr unsigned block=128;
-    union Slot { Point value; Slot() {} };
-    std::array<Slot,Inline> first;
-    std::array<std::unique_ptr<Slot[]>,(Max-Inline+block-1)/block> extra;
-    std::array<std::uint16_t,Heads> small;
-    using Dense=std::array<std::uint16_t,4096>;
-    std::unique_ptr<Dense> large;
-    std::span<std::uint16_t> heads{small};
-    const unsigned limit;
-    Slot &slot(unsigned n) {
-        if constexpr (Max>Inline) if (n>=Inline) {
-            n-=Inline;
-            return extra[n/block][n%block];
-        }
-        return first[n];
-    }
-public:
-    unsigned size=0,cursor=0;
-    explicit ProofQueue(unsigned capacity=Max,bool many=false):limit(std::min(capacity,Max)) {
-        if (many) {
-            large=std::make_unique<Dense>();
-            heads=*large;
-        } else small.fill(0);
-    }
-    const Point &operator[](unsigned i) { return slot(i).value; }
-    const Point *next() {return cursor<size ? &slot(cursor++).value : nullptr;}
-    template<class Match,class Build>
-    bool offer(std::uint32_t ip,std::uint32_t flags,unsigned hash,Match match,Build build) {
-        auto &head=heads[hash&(heads.size()-1)];
-        for (auto n=head;n;) {
-            const auto &p=slot(n-1).value;
-            n=p.link;
-            if (p.ip==ip && match(p,flags)) {
-                flags&=~p.flags;
-                if (!flags) return true;
-            }
-        }
-        if (size==limit) return false;
-        if constexpr (Max>Inline) if (size>=Inline && !((size-Inline)%block))
-            extra[(size-Inline)/block]=std::make_unique_for_overwrite<Slot[]>(block);
-        std::construct_at(&slot(size).value,build(flags,head));
-        head=static_cast<std::uint16_t>(++size);
-        return true;
-    }
 };
 
 struct ProofEdge {
