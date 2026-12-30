@@ -51,6 +51,10 @@ struct IntegerDemand {
     unsigned position,reg;
     fixed_width::KnownFacts value{};
 };
+// Optional physical check, one window per distinct use. A biased
+// comparison can admit more elements than the actual loop visits.
+// This additional footprint must never narrow a register interval.
+struct IndexWindow {std::uint64_t first=UINT64_MAX,last=0;};
 // Demands from the same caller share equations and a single allowance.
 // No result is published if any part of the solve is incomplete.
 // A caller-specific preservation witness is borrowed only by this solve.
@@ -58,7 +62,8 @@ struct IntegerDemand {
 // always ends the reaching definition.
 using IntegerPreservation=std::function<bool(unsigned,unsigned,const ZydisDecodedInstruction &)>;
 bool entered_registers(const Image &image,const FunctionCFG &cfg,std::span<IntegerDemand> demands,
-                       const IntegerInputs &actual,unsigned &remaining,const IntegerPreservation &preserves={});
+                       const IntegerInputs &actual,unsigned &remaining,const IntegerPreservation &preserves={},
+                       std::span<IndexWindow> windows={});
 IntegerProof entered_register(const Image &image,const FunctionCFG &cfg,unsigned position,
                               unsigned reg,const IntegerInputs &actual,unsigned &remaining);
 

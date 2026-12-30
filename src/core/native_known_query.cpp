@@ -178,6 +178,7 @@ struct IntegerQuery : Program {
     IntegerScope scope;
     unsigned &work;
     const IntegerPreservation *preserves=nullptr;
+    IndexWindow *window=nullptr;
     unsigned guards=2048;
     bool bounded=false,unchanged_entry=false;
     bool intervals=actual && std::ranges::any_of(actual->loads,[](const auto &n){return n.value!=n.last;});
@@ -203,6 +204,7 @@ struct IntegerQuery : Program {
         unsigned cc,width,shift,other_shift=0;
         U64 rhs=0;
         bool test=false;
+        unsigned bias=0;
     };
     std::vector<Node> nodes;
     std::vector<Link> links;
@@ -241,7 +243,7 @@ struct IntegerQuery : Program {
         return it->second;
     }
     std::optional<bool> forced(unsigned branch) {
-        if (scope!=IntegerScope::Index || !guards) return {};
+        if (window || scope!=IntegerScope::Index || !guards) return {};
         const auto result=path(branch,work,guards);
         if (!work) bounded=true;
         if (result.direction) witnesses.include(cfg.instructions[branch].ip);
@@ -291,10 +293,9 @@ struct IntegerQuery : Program {
     // A comparison on a source lane also constrains its surviving
     // copy. Both must have stayed unchanged back to one physical MOV.
     // In particular, a byte guard cannot validate the upper word.
-    bool compared_copy(unsigned at,unsigned reg,const ZydisDecodedOperand &arg) {
-        if (!intervals || arg.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-            !arg.size || fixed_width::byte_shift(arg.reg.value)) return false;
-        const auto original=gpr_number(arg.reg.value);
+    bool compared_copy(unsigned at,unsigned reg,Reg operand,unsigned width) {
+        if (!width || fixed_width::byte_shift(operand)) return false;
+        const auto original=gpr_number(operand);
         if (original<0 || original==4) return false;
         const auto offered=std::min(work/8,guards);
         if (!offered) return false;
@@ -317,7 +318,7 @@ struct IntegerQuery : Program {
             op.gpr(reg).replaced!=UINT64_MAX || op.operands[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
             gpr_number(op.operands[0].reg.value)!=int(reg)) return false;
         const auto &src=op.operands[1];
-        if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.size<arg.size ||
+        if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.size<width ||
             gpr_number(src.reg.value)!=original || fixed_width::byte_shift(src.reg.value)) return false;
         witnesses.include(cfg.instructions[writer].ip);
         return true;
@@ -341,13 +342,44 @@ struct IntegerQuery : Program {
         const auto matches=[&](const auto &arg) {
             return arg.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(arg.reg.value)==int(reg);
         };
+        unsigned bias=0;
         bool reversed=!matches(cmp.operands[0]);
         if (reversed && !matches(cmp.operands[1])) {
             if (!(cmp.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
                   (test && cmp.operands[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                    cmp.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                   cmp.operands[0].reg.value==cmp.operands[1].reg.value)) ||
-                !compared_copy(at_cmp,reg,cmp.operands[0])) return input;
+                   cmp.operands[0].reg.value==cmp.operands[1].reg.value))) return input;
+            const auto &arg=cmp.operands[0];
+            if (arg.type!=ZYDIS_OPERAND_TYPE_REGISTER) return input;
+            if (!intervals || !compared_copy(at_cmp,reg,arg.reg.value,arg.size)) {
+                // On the unsigned low arm, (x - first) <= span also
+                // constrains a copy kept since before the subtraction.
+                if (!window || test || (arg.size!=32 && arg.size!=64))
+                    return input;
+                const auto index=gpr_number(arg.reg.value);
+                if (index<0 || index==4) return input;
+                const auto tmp=local_writer(at_cmp,reg,{SSARegister::Bank::Gpr,unsigned(index),UINT64_MAX});
+                if (!tmp.op || tmp.op.ins->mnemonic!=ZYDIS_MNEMONIC_LEA || tmp.op.ins->address_width!=64 ||
+                    tmp.op.ins->operand_count_visible!=2 || tmp.op.operands[0].reg.value!=arg.reg.value ||
+                    !image.loader_unchanged(cfg.instructions[tmp.position].ip,tmp.op.ins->length) ||
+                    !image.loader_unchanged(cfg.instructions[at_cmp].ip,cmp.ins->length)) return input;
+                const auto &mem=tmp.op.operands[1].mem;
+                if (mem.index!=ZYDIS_REGISTER_NONE || mem.disp.value>=0 || mem.disp.value<INT32_MIN) return input;
+                bias=unsigned(-mem.disp.value);
+                const auto high=fixed_width::low(arg.size),limit=cmp.operands[1].imm.value.u&high;
+                const bool valid=(cc==2 || cc==6) && (cc!=2 || limit) && limit<=high-bias;
+                if (gpr_number(mem.base)!=int(reg) &&
+                    !compared_copy(tmp.position,reg,mem.base,arg.size)) return input;
+                if (!valid) {
+                    // A signed delta includes negative offsets. A
+                    // wrapped end is not a single local window either.
+                    *window={0,UINT64_MAX};
+                    return input;
+                }
+                window->first=std::min<U64>(window->first,bias);
+                window->last=std::max(window->last,bias+limit-unsigned(cc==2));
+                witnesses.include(cfg.instructions[tmp.position].ip);
+            }
             reversed=false;
         }
         if (reversed && !test) {
@@ -361,7 +393,8 @@ struct IntegerQuery : Program {
         Guard guard{cc,width,byte_shift(arg.reg.value)};
         guard.test=test;
         auto right=none;
-        if (other.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) guard.rhs=other.imm.value.u&mask;
+        guard.bias=bias;
+        if (other.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) guard.rhs=(other.imm.value.u&mask)+bias;
         else if (other.type==ZYDIS_OPERAND_TYPE_MEMORY && other.size==32 && width==32) {
             const auto *value=load(at_cmp);
             if (!value || value->last!=value->value) return input;
@@ -440,7 +473,9 @@ struct IntegerQuery : Program {
             g.test=false;
             g.rhs=0;
         }
-        return v.refine(Bound(g.cc,g.width,g.shift,g.rhs,nullptr,g.test));
+        auto bound=Bound(g.cc,g.width,g.shift,g.rhs,nullptr,g.test);
+        if (g.bias) bound.natural.first=g.bias;
+        return v.refine(bound);
     }
     // A call target, an exceptional entry or an unverified indirect
     // predecessor cannot inherit an ordinary register value. A direct
@@ -521,7 +556,7 @@ struct IntegerQuery : Program {
         for (auto i=first;i<ssa.size();++i) {
             const auto n=mapped(i);
             const auto &node=ssa[i];
-            if (equations && (node.kind==BraunSSA::Kind::Write || node.kind==BraunSSA::Kind::Phi)) {
+            if (equations && !window && (node.kind==BraunSSA::Kind::Write || node.kind==BraunSSA::Kind::Phi)) {
                 const bool write=node.kind==BraunSSA::Kind::Write;
                 const auto key=(U64(write ? node.position : node.block)*16+reg)*2+write;
                 const auto [it,fresh]=equations->try_emplace(key,n);
@@ -592,13 +627,21 @@ struct IntegerQuery : Program {
         },slot);
     }
 
-    IntegerProof solve(unsigned pos,unsigned reg,std::span<IntegerDemand> demands={}) {
+    IntegerProof solve(unsigned pos,unsigned reg,std::span<IntegerDemand> demands={},
+                       std::span<IndexWindow> windows={}) {
         if (actual && demands.size()>1) equations.emplace();
         add(Node::Unknown);
         const auto root=read(pos,reg);
-        for (const auto &d:demands) read(d.position,d.reg);
-        for (unsigned i=1;i<nodes.size() && !bounded;++i)
-            if (nodes[i].kind==Node::Read) expand(i);
+        for (unsigned i=0;i<demands.size();++i) {
+            const auto id=read(demands[i].position,demands[i].reg);
+            if (!windows.empty() && id!=i+1) return {.bounded=true};
+        }
+        // Keep each requested use separate. Only the subexpressions
+        // share definitions, never the guards on the final edges.
+        for (unsigned i=1;i<nodes.size() && !bounded;++i) if (nodes[i].kind==Node::Read) {
+            window=i<=windows.size() ? &windows[i-1] : nullptr;
+            expand(i);
+        }
         if (bounded) return {.bounded=true};
 
         // Widen inductive joins to a supplied count or its last valid
@@ -669,6 +712,8 @@ struct IntegerQuery : Program {
                 queue.push_back(target);
             }
         }
+        if (!windows.empty() && std::ranges::any_of(values,[](const V &v){return v.is_bottom();}))
+            return {.bounded=true};
         for (auto &d:demands) d.value=values[reads.at(U64(d.position)*16+d.reg)];
         return {values[root],nodes[root].slot,unchanged_entry,false,witnesses};
     }
@@ -676,13 +721,15 @@ struct IntegerQuery : Program {
 } // namespace
 
 bool entered_registers(const Image &image,const FunctionCFG &cfg,std::span<IntegerDemand> demands,
-                       const IntegerInputs &actual,unsigned &remaining,const IntegerPreservation &preserves) {
-    if (demands.empty() || !remaining) return false;
+                       const IntegerInputs &actual,unsigned &remaining,const IntegerPreservation &preserves,
+                       std::span<IndexWindow> windows) {
+    if (demands.empty() || !remaining || (!windows.empty() && windows.size()!=demands.size())) return false;
+    std::ranges::fill(windows,IndexWindow{});
     for (const auto &d:demands)
         if (d.position>=cfg.instructions.size() || d.reg>=16 || d.reg==4) return false;
     const Program program{image,cfg,cfg.instructions.front().ip,nullptr,nullptr,&actual};
     IntegerQuery query{program,IntegerScope::Index,remaining,preserves ? &preserves : nullptr};
-    return !query.solve(demands.front().position,demands.front().reg,demands).bounded;
+    return !query.solve(demands.front().position,demands.front().reg,demands,windows).bounded;
 }
 
 IntegerProof entered_register(const Image &image,const FunctionCFG &cfg,unsigned position,
