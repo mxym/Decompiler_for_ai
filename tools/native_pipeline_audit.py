@@ -596,12 +596,25 @@ def joint_consumers(data):
     micro = data.get(filename("micro_ir"), "")
     old = ("std::array<unsigned,32> live{};", "previous_write(unsigned &pos", "while (pos && mask_work)",
            "pos && (active || !spills.empty())", "for (auto it=spills.begin();it!=spills.end();)")
+    # A write trace on a different analysis path cannot witness the
+    # vector spill. Check the producer, lookup and use in their own bodies.
+    def owner(start):
+        return local.partition(start)[2].partition("\n};")[0]
+    vector = owner("class XmmTrace {")
+    spill = vector.partition("bool stack_source(")[2].partition("\n    }")[0]
+    lookup = owner("struct StackPath : StackPrefix {").partition("Definition find(")[2]
+    parts = local.partition("bool register_parts(")[2].partition("\n}")[0]
     uses = ("RegisterSet<std::uint8_t> live;", "BraunSSA::prefix(0,pos,mask_work,", "micro.gpr(wanted)",
             "BraunSSA::project_registers(path,[&]{return live || !spills.empty();},visit)",
-            "BraunSSA::project_registers(path,[&]{return bool(live);},visit)", "live.active&defs.written", "writer(pos,op,id==defs.primary,id)",
-            "live.clear_low()", "row.changed=micro.vectors().written", "const auto vectors=micro.vectors().written",
-            "spills.back().pos!=pos", "stack->find(pos,at,length*8,", "MemoryTrace writes;")
-    if (all(w in local for w in uses) and not any(w in local for w in old)
+            "live.active&defs.written", "writer(pos,op,id==defs.primary,id)", "live.clear_low()", "spills.back().pos!=pos")
+    trace = owner("struct StackPrefix {")
+    if (all(w in vector for w in uses) and not any(w in local for w in old)
+            and "MemoryTrace writes;" in trace and "transfer(decoder,image,code,tail,writes,options,false,this)" in trace
+            and "writes.reaching(pos,{start,bits,epoch})" in lookup and "writes[hit.position]" in lookup
+            and "stack->find(pos,at,length*8," in spill and "stack->writes[def.index]" in spill
+            and "BraunSSA::project_registers(path,[&]{return bool(live);},visit)" in parts
+            and "row.changed=micro.vectors().written" in owner("struct SavedInput {")
+            and "const auto vectors=micro.vectors().written" in owner("struct CallFootprint {")
             and "WinVectorInputs : RegisterSet<std::uint16_t>" in simd and "MicroVectors MicroOp::vectors()" in micro
             and "return pending() ? Step::Pass : Step::Write;" in prefix
             and "const auto step=transfer(--before);" in prefix and "prefix(first,pos,work,transfer,&exhausted)" in registers
