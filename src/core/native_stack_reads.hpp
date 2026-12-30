@@ -178,6 +178,9 @@ std::uint8_t win64_residual_inputs(const Image &,std::uint32_t ip,const ZydisDec
                                    const ZydisDecodedOperand *,std::uint8_t pending);
 WinEntryReads win64_stack_reads(const Image &,std::uint32_t target,unsigned &work,
                                const FunctionCode *owner=nullptr,std::uint8_t relay=0);
+// Verify byte extents, not just argument slots, across direct calls and tails.
+enum class WinExtent : std::uint8_t { Open, Bounded, Assumed };
+WinExtent win64_stack_extent(const Image &,std::uint32_t target,unsigned slots,unsigned &work);
 WinEntryReads win64_unframed_return(const Image &,std::uint32_t target,unsigned &work);
 // Resolve only direct forwarding edges needed by a register-only
 // question. The original cache never contains transitive evidence.

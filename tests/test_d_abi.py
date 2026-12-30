@@ -1035,9 +1035,9 @@ def saved_above_arguments(exe, path):
     # into unrelated registers. Two other caller bodies must agree
     # about the stack extent, even if this owner contains more sites.
     def case(*, save="4c89442428", left="4c8b542428 4c01d0", right="488b542428 4839da 7602 31c0",
-             peers=2, reverse=False, competing=False, child="", prep=""):
+             peers=2, reverse=False, competing=False, child="", prep="", nested=()):
         before, unwind, end = FRAME
-        parts, sites = [LEAF], []
+        parts, sites = list(nested) or [LEAF], []
         fall, taken = B(left)+end, B(right)+end
         if child:
             parts.append(B(child))
@@ -1057,7 +1057,8 @@ def saved_above_arguments(exe, path):
             sites.append(pc)
         data, entries = program(parts)
         struct.pack_into("<I", data, 0x98+16, entries[index])
-        append_unwind(data, ["01000000"]*index + [unwind]*(peers+1))
+        forms = ["01040100 04420000"]*index if nested else ["01000000"]*index
+        append_unwind(data, forms + [unwind]*(peers+1))
         path.write_bytes(data)
         exact = f"explain call:rva:{sites[0]:x} 1"
         full = f"explain {entries[index]:x} 128"
@@ -1066,11 +1067,58 @@ def saved_above_arguments(exe, path):
         rows = list(map(text, run(exe, path, commands + commands[::-1], mode="--session-compact")))
         assert rows == rows[::-1], rows
         focused = rows[2] if reverse else rows[0]
-        assert ("sub_1000(" in focused) == ("sub_1000(" in rows[1]), rows
+        for label in ("sub_1000(", "if Win64 frames"):
+            assert (label in focused) == (label in rows[1]), rows
         return focused
+
+    # A disputed word follows argument five. Its full reload proves
+    # a caller save only if the nested byte accesses stay in range.
+    def extent(leaf, *stages, expected="physical", resume=b"", reverse=False):
+        helpers = []
+        for stage in stages or (b"",):
+            prefix = B("4883ec28")
+            if not helpers:
+                prefix += B("8b442450") + LEAF[4:-1]
+            prefix += stage
+            after = (b"" if helpers else resume) + B("4883c428 c3")
+            target = (len(prefix)+5+len(after)+15) & ~15
+            helpers.append(prefix+direct(0xe8, len(prefix), target)+after)
+        # Give the last helper a real frame too. Its incoming private
+        # area ends at displacement 0x28+0x30 from adjusted RSP.
+        helpers.append(B("4883ec28")+leaf+B("4883c428 c3"))
+        row = case(nested=helpers, reverse=reverse)
+        seen = ("conditional" if "if Win64 frames" in row else
+                "strict" if "sub_1000(" in row else "physical")
+        assert expected == seen and "rsp+32" in row, (leaf, stages, row)
 
     for reverse in (False, True):
         assert "mem32[rsp+32]=7)" in case(reverse=reverse)
+        low, high = B("31d2"), B("48ba0000000001000000")
+        paths = fork(high, low) if reverse else fork(low, high)
+        extent(paths+B("8b449454"), reverse=reverse)
+    for code in ("8b442454", "0f10442448", "31d2 8b449454", "48c7c2ffffffff 8b449458"):
+        extent(B(code), expected="strict")
+    for code in ("8b442455", "0f10442449", "baffffffff 8b449458", "8b449454", "8b842488000000"):
+        extent(B(code))
+    extent(B("ffd0"), expected="conditional")
+    extent(B("488d542410 ffd0"))
+    extent(B("ffd0 8b442455"))
+
+    # Pass a local address in a home word, then through a further
+    # helper. A different stored high byte or a path with a shifted
+    # address cannot share the nearer bound.
+    take = B("4c8d542410 4c891424 4531d2")
+    relay = B("4c8b5c2430 4c891c24 4531db")
+    get = B("4c8b5c2430")
+    for stages in ((take,), (take, relay), (take+B("c644240800"),)):
+        extent(get+B("418b4314"), *stages, expected="conditional")
+        extent(get+B("418b4315"), *stages)
+    extent(get+B("418b4314"), take+B("c644240700"))
+    for after in (B("8b4015"), B("66b80000 8b4015"), fork(B("31c0"), B("8b4015"))):
+        extent(B("488b442430"), take, resume=after)
+    extent(B("488b442430"), take, resume=B("31c0"), expected="conditional")
+
+    for reverse in (False, True):
         # The other arm supplies the comparison witness. This arm must
         # still reload the saved version, not a whole or partial overwrite
         # through a copy of RSP. Test both sides of the eight-byte range.

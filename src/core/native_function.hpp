@@ -327,6 +327,7 @@ struct FunctionCode {
         // Complete local setup matching an ordinary named Win64 import.
         bool fixed_import=false;
         bool incomplete=false,sequence_setup=false;
+        bool assumed_frame=false; // Nested bounds rely on Win64 frame ownership.
         std::uint8_t inputs=0,prepared=0;
         std::uint8_t bytes=0,words=0;
         std::uint8_t entry_reads=0;

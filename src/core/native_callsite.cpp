@@ -7304,6 +7304,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         if (site.sysv && row.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP) text.insert(0,"tail ");
         text+="("+joined+(compact ? ")" : ");");
         text+=location;
+        if (site.assumed_frame) text+=" /* if Win64 frames */";
         if (site.sysv && site.sysv->declaration_only && !row.op->direct) text+=" /* ABI */";
         if (site.sysv && site.sysv->variadic_al)
             text+=" /* SysV saves, al="+std::to_string(*site.sysv->variadic_al)+" */";

@@ -438,6 +438,10 @@ struct Entry {
     WinStackWidths bytes{};
     std::array<Copies,16> copies{};
     std::array<int,16> relative{};
+    // Only a requested byte-extent proof materializes pointer spills.
+    using Spills=std::vector<std::pair<int,int>>;
+    Spills pointers;
+    unsigned pending_results=0;
     // Exact entry pointers staged in volatile scratch registers.
     // A low nibble is a candidate before a direct call. The upper
     // nibble is a value proven unchanged by that one physical leaf.
@@ -584,6 +588,7 @@ struct Entry {
         image_loads&=other.image_loads;
         original_first|=other.original_first;
         pristine&=other.pristine;
+        pending_results|=other.pending_results;
         table_inputs|=other.table_inputs;
         table_regs|=other.table_regs;
         writes|=other.writes;
@@ -643,7 +648,7 @@ struct Entry {
         }
         return static_cast<Byte>(pending);
     }
-    void call(bool trusted,bool allocates,unsigned preserved) {
+    void call(bool trusted,bool allocates,unsigned preserved,bool followed) {
         image_loads=0;
         reset_outgoing();
         stack_values={};
@@ -662,7 +667,7 @@ struct Entry {
         constexpr unsigned clobber=win64_abi.volatile_gpr;
         for (auto m=clobber;m;m&=m-1) {
             const auto i=std::countr_zero(m);
-            if (i!=0 && i!=10 && i!=11) capture(relative[i]);
+            if (!followed && i!=0 && i!=10 && i!=11) capture(relative[i]);
             relative[i]=none;
             result_alias[i]=0;
             copies[i]={};
@@ -752,8 +757,145 @@ std::string ordinary_call(const Image &image,U32 ip,const Ins &ins,const Operand
 }
 
 struct EntryCheck {
-    enum class Kind { Relay, Helper, Leaf, Direct, Operand } kind;
-    unsigned mask;
+    enum class Kind { Relay, Helper, Leaf, Direct, Operand, Frame } kind;
+    // A frame projection uses byte limits instead of carrier masks.
+    unsigned mask=0;
+    struct Frames {
+        struct Window {
+            U32 target;
+            int limit;
+            unsigned parent=0;
+            Entry::Spills pointers;
+            decltype(Entry::relative) registers{};
+            unsigned observed=0;
+        };
+        std::vector<Window> pending;
+        unsigned current=0;
+        bool conditional=false;
+        Window &active() { return pending[current]; }
+        unsigned inherited() const { return current ? pending[pending[current].parent].observed : 0; }
+
+        // Outgoing register and spill addresses can come back through
+        // a child. A returned alias used by the caller cannot be assumed
+        // to point outside its frame. A full overwrite ends that demand.
+        static constexpr unsigned memory=1u<<16;
+        void observe(Entry &s,const MicroOp &op) {
+            const auto regs=op.gprs();
+            const auto reads=op.ins->meta.category==ZYDIS_CATEGORY_CALL ? s.pending_results :
+                (regs.read|(op.memory().reads ? memory : 0));
+            active().observed|=s.pending_results&reads;
+            for (auto m=regs.written&s.pending_results;m;m&=m-1) {
+                const auto id=std::countr_zero(m);
+                if (op.gpr(id).replaced==UINT64_MAX) s.pending_results&=~(1u<<id);
+            }
+        }
+        bool returns(const Entry &s) {
+            for (auto m=inherited()&~memory;m;m&=m-1) {
+                const auto id=std::countr_zero(m);
+                const auto expected=win64_abi.preserved_gpr()&(1u<<id) ? active().registers[id] : none;
+                if (expected==unknown || s.relative[id]!=expected) return false;
+            }
+            return true;
+        }
+
+        // An inherited pointer stays in its original allocation. A
+        // direct RSP access never gets to use a more distant limit.
+        bool covers(int origin,int pos,unsigned bytes,unsigned &work) const {
+            int offset=0;
+            for (auto i=current;;i=pending[i].parent) {
+                const int end=offset+pending[i].limit;
+                if (origin<8) return pos+int(bytes)<=end;
+                if (origin<end) {
+                    if (origin<offset+8 || pos<offset+8 || pos+int(bytes)>end) return false;
+                    if (i) return true;
+                    // The outer activation doesn't own its caller's
+                    // argument area. Only the initialized home word
+                    // used to form this address was actually witnessed.
+                    const auto home=offset+((origin-offset)&~7);
+                    return home<offset+base_slot && pos>=home && pos+int(bytes)<=home+8;
+                }
+                if (!i || !work) return false;
+                --work;
+                offset=end;
+            }
+        }
+
+        // Rebase both the location of a spill and the pointer it holds.
+        // The child starts one word below the caller's current RSP.
+        bool submit(Entry &s,U32 target,unsigned &work) {
+            const int sp=s.relative[4];
+            if (sp<-span+8 || !win64_abi.call_frame(sp) || s.nonhome_escape) return false;
+            const int delta=8-sp;
+            // A frame convention cannot limit writes through a
+            // pointer supplied to a target we cannot inspect.
+            if (target==UINT32_MAX) {
+                for (auto id:EntryReads::win) if (s.relative[id]!=none) return false;
+                return s.pointers.empty();
+            }
+            auto &child=pending.emplace_back(Window{target,delta,current});
+            child.registers=s.relative;
+            for (auto &pos:child.registers) pos=plus(pos,delta);
+            child.registers[4]=0;
+            s.pending_results=win64_abi.volatile_gpr|win64_abi.preserved_gpr()|memory;
+            for (auto &[slot,value]:s.pointers) {
+                if (!work || slot<sp || slot>span-8) return false;
+                --work;
+                const int cell=plus(slot,delta);
+                if (cell==unknown) return false;
+                child.pointers.emplace_back(cell,plus(value,delta));
+                value=unknown; // a later reload needs a fresh complete store
+            }
+            return true;
+        }
+
+        bool access(Entry &s,const Ins &ins,const Operand *ops,unsigned op,int pos,
+                    bool read,bool write,int &loaded,unsigned &work) const {
+            const auto &v=ops[op];
+            const auto m=ins.mnemonic;
+            if (pos!=none) {
+                const auto id=gpr_number(v.mem.base==ZYDIS_REGISTER_NONE ? v.mem.index : v.mem.base);
+                if (pos==unknown || pos<s.relative[4] || !v.size || v.size%8 ||
+                    (pos<8 && pos+int(v.size/8)>0) ||
+                    !covers(id<0 ? none : s.relative[id],pos,v.size/8,work) ||
+                    m==ZYDIS_MNEMONIC_BT || m==ZYDIS_MNEMONIC_BTC ||
+                    m==ZYDIS_MNEMONIC_BTR || m==ZYDIS_MNEMONIC_BTS) return false;
+            }
+
+            // Carry only whole GPR copies. An overlapping store poisons
+            // the address until it is independently replaced in full.
+            const bool move=op<2 && m==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2;
+            const int id=move && ops[1-op].type==ZYDIS_OPERAND_TYPE_REGISTER ?
+                gpr_number(ops[1-op].reg.value) : -1;
+            const int source=write && id>=0 ? s.relative[id] : none;
+            bool saved=false;
+            for (auto &[slot,value]:s.pointers) {
+                if (!work) return false;
+                --work;
+                if (pos==none) {
+                    if (write) value=unknown;
+                } else if (pos<slot+8 && pos+int(v.size/8)>slot) {
+                    if (read) {
+                        if (value==unknown || slot!=pos || v.size!=64 || op!=1 || id<0) return false;
+                        loaded=value;
+                    }
+                    if (write) {
+                        if (source!=none && slot==pos &&
+                            (v.size==64 || (v.size==32 && value==source))) {
+                            value=source;
+                            saved=true;
+                        } else value=unknown;
+                    }
+                }
+            }
+            if (source!=none && pos>=8 && (inherited()&memory)) return false;
+            if (!saved && source!=none) {
+                if (pos==none || pos<s.relative[4] || v.size!=64 || source==unknown) return false;
+                const auto at=std::ranges::lower_bound(s.pointers,pos,{},&Entry::Spills::value_type::first);
+                s.pointers.emplace(at,pos,source);
+            }
+            return true;
+        }
+    } *frames=nullptr;
     void cross(const Image &,Entry &,U32 target,unsigned &work) const;
 };
 
@@ -790,6 +932,21 @@ struct EntryFlow {
     WinCallPath *path=nullptr;
     EntryCheck *check=nullptr;
     bool direct_first() const {return check && check->kind==EntryCheck::Kind::Direct;}
+    EntryCheck::Frames *bounds() const { return check ? check->frames : nullptr; }
+    bool local_address(const Entry &s,int pos,bool formed=false) {
+        if (pos==none || pos==unknown || s.relative[4]<-span || pos<s.relative[4]) return false;
+        if (pos>=0) {
+            // A fresh incoming home address requires a complete
+            // preceding write. A received address was checked at its source.
+            if (pos<8 || (formed && !s.initialized_home(pos)) ||
+                !bounds()->covers(pos,pos,1,work)) return false;
+        }
+        bounds()->conditional=true;
+        return true;
+    }
+    bool derived(const Entry &s,int origin,int pos) {
+        return local_address(s,pos,origin<8) && (origin<8 || bounds()->covers(origin,pos,1,work));
+    }
     bool selected_relay() const {
         return check && (check->kind==EntryCheck::Kind::Relay || check->kind==EntryCheck::Kind::Operand);
     }
@@ -1077,6 +1234,7 @@ struct EntryFlow {
     }
 
     bool merge(Entry &dest,const Entry &source) {
+        if (dest.pointers!=source.pointers) reads.conflict=true;
         auto old=dest;
         dest.join(source,reads.buffer_exclusions);
         // Record the witness on any already scheduled transfer. A
@@ -1121,7 +1279,15 @@ struct EntryFlow {
         const auto m=ins.mnemonic;
         const bool pair=ins.operand_count_visible==2 && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
             v[1].type==ZYDIS_OPERAND_TYPE_REGISTER;
-        if (!s.frame_exposed) for (unsigned i=0;i<ins.operand_count_visible;++i) {
+        const bool zero=pair && (m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) &&
+            v[0].reg.value==v[1].reg.value;
+        if (bounds() && m==ZYDIS_MNEMONIC_LEA && ins.operand_count_visible==2) {
+            const int pos=s.address(ins,v[1]);
+            const auto &mem=v[1].mem;
+            const int base=gpr_number(mem.base==ZYDIS_REGISTER_NONE ? mem.index : mem.base);
+            if (pos!=none && (base<0 || v[0].size!=64 || !derived(s,s.relative[base],pos))) reads.conflict=true;
+        }
+        if (bounds() || !s.frame_exposed) for (unsigned i=0;i<ins.operand_count_visible;++i) {
             if (v[i].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                 !(v[i].actions&ZYDIS_OPERAND_ACTION_MASK_READ)) continue;
             const auto id=gpr_number(v[i].reg.value);
@@ -1131,10 +1297,18 @@ struct EntryFlow {
                 (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB);
             const bool frame=i==1 && pair && m==ZYDIS_MNEMONIC_MOV && v[0].size==64 &&
                 (gpr_number(v[0].reg.value)==4 || gpr_number(v[0].reg.value)==5);
+            if (bounds() && !adjust && !zero) {
+                const bool move=i==1 && m==ZYDIS_MNEMONIC_MOV &&
+                    (v[0].type==ZYDIS_OPERAND_TYPE_MEMORY ||
+                     (pair && v[0].size==64 && gpr_number(v[0].reg.value)>=0));
+                const bool step=!i && v[0].size==64 && ins.operand_count_visible==2 &&
+                    (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
+                    v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+                if ((!move && !step && m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) ||
+                    !local_address(s,s.relative[id])) reads.conflict=true;
+            }
             if (!adjust && !frame) s.expose_frame();
         }
-        const bool zero=pair && (m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) &&
-            v[0].reg.value==v[1].reg.value;
         const int dest=pair && m==ZYDIS_MNEMONIC_MOV && v[0].size>=32 ? gpr_number(v[0].reg.value) : -1;
         const int source=dest>=0 ? gpr_number(v[1].reg.value) : -1;
         Copies moved;
@@ -1363,13 +1537,17 @@ struct EntryFlow {
             static_cast<Byte>(1+(pos-start)/8+(v.size==64 ? 16 : 0));
     }
 
-    void access(Entry &s,const Ins &ins,const Operand *ops,unsigned op,int pos) {
+    void access(Entry &s,const Ins &ins,const Operand *ops,unsigned op,int pos,int &loaded) {
         const auto &v=ops[op];
         const auto m=ins.mnemonic;
         const bool write=(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)!=0;
         const bool read=(v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && (op || !fixed_memory_assignment(ins,ops));
         if (direct_first() && pos!=none && (pos==unknown || pos<s.relative[4] ||
             pos+int(v.size/8)>base_slot || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT))) reads.conflict=true;
+        if (const auto bound=bounds()) {
+            if (!bound->access(s,ins,ops,op,pos,read,write,loaded,work)) reads.conflict=true;
+            if (pos>=8 && !write) return; // not a request to classify an argument
+        }
         if (s.original_first && m==ZYDIS_MNEMONIC_MOV && ins.address_width==64 &&
             v.mem.base==ZYDIS_REGISTER_RCX && v.mem.index==ZYDIS_REGISTER_NONE &&
             !v.mem.disp.value && (read || write) && v.size && v.size<=64 &&
@@ -1647,35 +1825,55 @@ struct EntryFlow {
     // The index is a machine value at this exact use. Unlike the
     // register equations, the frame and initialised bytes depend on
     // the incoming transfer and must be checked again on each visit.
-    bool local_index(const Entry &s,U32 ip,const Ins &ins,const Operand &v,int base) {
+    bool local_index(const Entry &s,U32 ip,const Ins &ins,const Operand &v,int base,int &address) {
         const auto &mem=v.mem;
         const auto id=gpr_number(mem.index),sp=s.relative[4];
-        if (id<0 || id==4 || (base!=4 && base!=5) || sp==none || sp==unknown ||
-            s.relative[base]==none || s.relative[base]==unknown || s.relative[id]!=none ||
+        const auto extent=bounds();
+        if (id<0 || id==4 || base<0 || sp<-span || s.relative[base]<-span || s.relative[id]!=none ||
             !mem.scale || mem.scale>8 || mem.disp.value < -span || mem.disp.value>span ||
-            !v.size || v.size>64 || v.size%8 || ins.address_width!=64 ||
+            !v.size || v.size%8 || ins.address_width!=64 ||
             (v.actions!=ZYDIS_OPERAND_ACTION_READ && v.actions!=ZYDIS_OPERAND_ACTION_WRITE) ||
-            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
+            (!extent && ((base!=4 && base!=5) || v.size>64))) return false;
 
         const auto pos=graph().index_at(ip);
-        if (previous.empty()) {
+        if (!extent && previous.empty()) {
             if (!level && !check && !path && !return_entry && pos<seen.size() && seen[pos]!=Indexed) {
                 seen[pos]=Indexed;
                 indices.push_back({pos,unsigned(id)});
             }
             return false;
         }
-        const auto it=std::ranges::lower_bound(indices,pos,{},&IntegerDemand::position);
-        if (it==indices.end() || it->position!=pos || it->reg!=unsigned(id)) return false;
+        auto it=std::ranges::lower_bound(indices,pos,{},&IntegerDemand::position);
+        if (it==indices.end() || it->position!=pos) {
+            if (!extent) return false;
+            const auto at=it-indices.begin();
+            it=indices.insert(it,IntegerDemand{pos,unsigned(id)});
+            auto w=windows.insert(windows.begin()+at,IndexWindow{});
+            if (!entered_registers(image,graph(),{&*it,1},{},work,{},{&*w,1})) return false;
+        }
+        if (it->reg!=unsigned(id)) return false;
         const auto &window=windows[it-indices.begin()];
         const auto &x=it->value;
+        if (x.is_bottom()) return false;
         const bool guarded=window.first<=window.last;
-        if (x.is_bottom() || x.hi>span || window.last>span) return false;
+        const auto lo=std::bit_cast<std::int64_t>(guarded ? std::min(x.lo,window.first) : x.lo);
+        const auto hi=std::bit_cast<std::int64_t>(guarded ? std::max(x.hi,window.last) : x.hi);
+        if (lo>hi || lo<-span || hi>span || (!extent && lo<0)) return false;
         const auto origin=s.relative[base]+mem.disp.value;
-        const auto first=origin+std::int64_t(std::min(x.lo,window.first))*mem.scale;
-        const auto last=origin+std::int64_t(std::max(x.hi,window.last))*mem.scale;
+        const auto first=origin+lo*mem.scale;
+        const auto last=origin+hi*mem.scale;
         const auto end=last+v.size/8;
-        if (first<sp || end>0) return false;
+        if (first<sp || end>span) return false;
+        if (extent) {
+            // Even a constant SIB expression can reload a saved pointer.
+            // Only nonsingleton, non-aliasing ranges skip the exact access.
+            if (first==last) {address=int(first); return false;}
+            if (!s.pointers.empty()) return false;
+            if (first>=8 && v.actions==ZYDIS_OPERAND_ACTION_READ)
+                return extent->covers(s.relative[base],int(first),unsigned(end-first),work);
+        }
+        if (end>0) return false;
         const auto overlaps=[&](const Entry::FrameCopy &saved) {
             return saved.mask && end>saved.pos && first<saved.pos+(saved.mask==255 ? 8 : 4);
         };
@@ -1703,7 +1901,7 @@ struct EntryFlow {
         const int src=s.relative[6],dst=s.relative[7];
         bool copy=false;
         int length=0;
-        if (repeat && !repeat_access(s,ins,copy,length)) return false;
+        if (repeat && (!s.pointers.empty() || !repeat_access(s,ins,copy,length))) return false;
         if (repeat) {
             s.reset_outgoing();
             if (!previous.empty() && length && dst!=none && s.clear_direction) {
@@ -1758,7 +1956,7 @@ struct EntryFlow {
             if (ins.operand_width!=64 || !n || v[0].type==ZYDIS_OPERAND_TYPE_MEMORY) return false;
             if (m==ZYDIS_MNEMONIC_POP) {
                 const auto id=v[0].type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(v[0].reg.value) : -1;
-                if (id<0 || id==4) return false;
+                if (id<0 || id==4 || !s.pointers.empty()) return false;
                 if (s.scratch_live && s.relative[4]==s.scratch) {
                     // A POP can recycle an unused allocation. Only the
                     // discarded value in a volatile register is harmless.
@@ -1780,6 +1978,7 @@ struct EntryFlow {
             s.release_frame();
             return s.relative[4]!=unknown && s.relative[4]<=0;
         }
+        int dest=none;
         stack_scalars.load=0;
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &a=v[i];
@@ -1802,16 +2001,18 @@ struct EntryFlow {
             const bool store=!i && m==ZYDIS_MNEMONIC_MOV && a.actions==ZYDIS_OPERAND_ACTION_WRITE;
             const int from=store && n==2 && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER ?
                 gpr_number(v[1].reg.value) : -1;
-            const bool indexed=!private_copies && !s.scratch_live && (load || store) &&
-                (from<0 || s.relative[from]==none) &&
-                a.mem.index!=ZYDIS_REGISTER_NONE && local_index(s,ip,ins,a,base);
+            int pos=exact ? *exact : s.address(ins,a);
+            const bool indexed=pos==unknown && !private_copies && !s.scratch_live &&
+                (load || store || (bounds() && a.actions==ZYDIS_OPERAND_ACTION_READ)) &&
+                (from<0 || s.relative[from]==none) && a.mem.index!=ZYDIS_REGISTER_NONE &&
+                local_index(s,ip,ins,a,base,pos);
             // An indexed store stays inside the verified allocation
             // but can still overlap any of our private snapshots.
             if (indexed && store) {
                 s.reset_outgoing();
                 s.expose_frame();
             }
-            if (!repeat && !indexed) access(s,ins,v,i,exact ? *exact : s.address(ins,a));
+            if (!repeat && !indexed) access(s,ins,v,i,pos,dest);
             if (base>=0) {
                 const auto alias=s.result_alias[base];
                 if ((a.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && (i || !fixed_memory_assignment(ins,v)))
@@ -1822,13 +2023,12 @@ struct EntryFlow {
                 (a.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
                 const auto id=gpr_number(v[1].reg.value);
                 if (id>=0 && s.relative[id]!=none) s.expose_frame();
-                if (id>=0) s.capture(s.relative[id]);
+                if (id>=0 && !bounds()) s.capture(s.relative[id]);
             }
         }
         if (stack_scalars.load || s.stack_values.live) stack_scalars.consume(s.stack_values,ins,v);
         reads.scalar_slots|=stack_scalars.numeric;
         reads.scalar_conflict|=static_cast<std::uint16_t>(stack_scalars.conflict);
-        int dest=none;
         Byte result=0;
         bool independent=false,allocator=false,image_load=false;
         if (n>=2 && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].size==64) {
@@ -1864,9 +2064,10 @@ struct EntryFlow {
                 dest=plus(s.relative[4],-int(s.allocation));
             else if (index>=0 && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
                      v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].imm.value.s>=-span &&
-                     v[1].imm.value.s<=span)
+                     v[1].imm.value.s<=span) {
                 dest=plus(s.relative[index],(m==ZYDIS_MNEMONIC_ADD ? 1 : -1)*v[1].imm.value.s);
-            else if (index>=0 && (v[0].actions&ZYDIS_OPERAND_ACTION_MASK_READ) && s.relative[index]!=none)
+                if (bounds() && dest!=none && index!=4 && !derived(s,s.relative[index],dest)) return false;
+            } else if (index>=0 && (v[0].actions&ZYDIS_OPERAND_ACTION_MASK_READ) && s.relative[index]!=none)
                 dest=unknown;
         }
         for (unsigned i=0;i<ins.operand_count;++i) {
@@ -2413,6 +2614,8 @@ struct EntryFlow {
         }
         const auto &ins=*operation.ins;
         const auto *v=operation.operands.data();
+        if (bounds() && (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_LOCK)))
+            return Route::Reject;
         const bool initial=!owner && seen[i]==Unseen;
         if (initial) {
             seen[i]=Visited;
@@ -2421,6 +2624,7 @@ struct EntryFlow {
         }
         const auto next=ip+ins.length;
         const auto kind=ins.meta.category;
+        if (s.pending_results && kind!=ZYDIS_CATEGORY_RET) bounds()->observe(s,operation);
         if (s.return_call && (kind==ZYDIS_CATEGORY_CALL || operation.gpr(0).written)) s.return_call=0;
         if (unframed) {
             // The inferred limit is not an exit. An anonymous helper
@@ -2460,7 +2664,7 @@ struct EntryFlow {
         }
         if (s.receiver_exit && kind!=ZYDIS_CATEGORY_RET) test_receiver(s,operation);
         if (kind==ZYDIS_CATEGORY_RET) {
-            if (s.relative[4]!=0 || ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
+            if ((bounds() && !bounds()->returns(s)) || s.relative[4]!=0 || ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
                 ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible) {
                 reads.conflict=true;
                 return Route::Reject;
@@ -2516,10 +2720,28 @@ struct EntryFlow {
             // An indirect memory target is itself an address
             // read. Its home slot must not be mistaken for an
             // otherwise narrow argument or go unnoticed.
-            if (ins.operand_count_visible && v[0].type==ZYDIS_OPERAND_TYPE_MEMORY)
-                access(s,ins,v,0,s.address(ins,v[0]));
+            if (ins.operand_count_visible && v[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                int indirect=none;
+                access(s,ins,v,0,s.address(ins,v[0]),indirect);
+            }
             WinImportResult result{};
             const bool trusted=imported(s,ins,v,next,result);
+            if (auto *frames=bounds()) {
+                const auto sp=s.relative[4];
+                if (!frames->submit(s,trusted ? UINT32_MAX : op.target,work)) return Route::Reject;
+                if (!trusted) {
+                    // A real frame is required for an ABI-qualified
+                    // conclusion. A tail has no fresh stack allocation.
+                    const auto frame=win64_frame_prefix(image,first,end);
+                    const auto cost=frame.body>first ? frame.body-first : 1u;
+                    work-=std::min(work,cost);
+                    if (!work || frame.body<=first || frame.begin!=first || frame.end!=end ||
+                        frame.body>op.ip || frame.probe_call || frame.stack_pointer()!=sp ||
+                        frame.outgoing()<win64_abi.shadow || (ins.raw.imm[0].is_relative && op.target==UINT32_MAX))
+                        return Route::Reject;
+                    if (op.target==UINT32_MAX) frames->conditional=true;
+                }
+            }
             // Borrow only a nonvolatile value across an import
             // verified on every visit to this same frozen graph.
             if (!owner && (initial || !trusted)) seen[i]=trusted ? Imported : Visited;
@@ -2553,8 +2775,9 @@ struct EntryFlow {
                 recurrence=s.lanes.kinds[echo_position]&~VectorOrigins::Arithmetic;
             if (!terminal && !trusted && (s.image_loads&1) && ins.length==5 && ins.raw.imm[0].is_relative)
                 s.return_call=next;
-            if (check && !direct_first() && !terminal) check->cross(image,s,op.target,work);
-            s.call(trusted,trusted && result==WinImportResult::Allocation,saved);
+            if (check && !direct_first() && !check->frames && !terminal) check->cross(image,s,op.target,work);
+            s.call(trusted,trusted && result==WinImportResult::Allocation,saved,
+                   bounds() && !trusted && op.target!=UINT32_MAX);
             if (recurrence) s.lanes.kinds[0]=recurrence;
             reads.escaped|=s.escaped;
             reads.local_escape|=s.escaped;
@@ -2845,6 +3068,11 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     start.live[0]=start.live[10]=start.live[11]=255;
     start.relative.fill(none);
     start.relative[4]=0;
+    if (auto *frames=audit.bounds()) {
+        frames->active().observed=frames->inherited();
+        start.pointers=std::move(frames->active().pointers);
+        if (frames->current) start.relative=frames->active().registers;
+    }
     for (unsigned i=0;i<4;++i) {
         auto &copy=start.copies[EntryReads::win[i]];
         copy.load(16+i,255);
@@ -2949,6 +3177,26 @@ void EntryCheck::cross(const Image &image,Entry &s,U32 target,unsigned &work) co
     if (kind==Kind::Relay) {
         for (auto m=carriers;m;m&=m-1) s.copies[std::countr_zero(m)]={};
     } else s.before_self=false;
+}
+
+WinExtent win64_stack_extent(const Image &image,U32 target,unsigned slots,unsigned &work) {
+    // A tail reuses the interval through EntryFlow::follow. A child
+    // CALL starts one word below the current stack allocation.
+    EntryCheck::Frames frames;
+    frames.pending.push_back({target,int(win64_abi.entry_stack(slots))});
+    EntryCheck check{EntryCheck::Kind::Frame,0,&frames};
+    const bool ok=abi_work(frames.pending,[&](const auto &next) {
+        const auto pc=next.target; // pending can grow during a transfer
+        if (!work) return false;
+        --work;
+        if (abi_at(image,pc).id!=AbiId::Win64) return false;
+        const auto audit=inspect_reads(image,pc,work,nullptr,nullptr,nullptr,nullptr,0,0,&check);
+        ++frames.current;
+        return audit.complete && audit.normal && !audit.conflict && !audit.indexed &&
+            !audit.nonhome_escape && !audit.escaped && !audit.self_call;
+    });
+    if (!ok) return WinExtent::Open;
+    return frames.conditional ? WinExtent::Assumed : WinExtent::Bounded;
 }
 
 WinEntryReads win64_stack_reads(const Image &image,U32 target,unsigned &work,const FunctionCode *owner,Byte relay) {

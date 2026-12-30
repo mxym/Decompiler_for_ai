@@ -2414,7 +2414,7 @@ struct Binding {
     unsigned single_sources=0;
     bool peer=false,restores_next=false,open_tail=false,stale_bank=false;
     bool checked_reload=false,open_reload=false,addressed=false,shifted=false;
-    bool compared_relay=false;
+    bool compared_relay=false,assumed_frame=false;
 
     // A lookup key can remain unchanged after a comparison. It
     // must be a fresh dword on every path, with no competing bank
@@ -2826,6 +2826,7 @@ struct Binding {
         call.inputs=15;
         call.prepared=static_cast<Byte>(use.physical ? fresh|(15u&~use.relayed) : fresh);
         call.incomplete=use.physical;
+        call.assumed_frame=assumed_frame;
         call.observed=true;
         call.stack=result.stack;
         call.stack_floating=use.floating;
@@ -3710,8 +3711,9 @@ struct WinStackCalls::Index {
         return accept(support);
     }
 
-    bool consumers(const Image &image,U32 entry,U32 target,const Binding &proof,unsigned required) {
-        auto extra=inputs(image,target,true);
+    bool consumers(const Image &image,U32 entry,U32 target,const Binding &proof,unsigned required,
+                   std::optional<WinEntryReads> extra={}) {
+        if (!extra) extra=inputs(image,target,true);
         if (!extra || !extra->complete) return false;
         const auto &use=proof.use;
         if (!extra->observed_positions(use,required)) {
@@ -3947,8 +3949,8 @@ struct WinStackCalls::Index {
         }).sources();
     }
 
-    bool confirmed_saves(const Image &image,const FunctionCode &code,U32 pc,const State &s,
-                         const WinStackUse &use,U32 earliest) {
+    bool confirmed_saves(const Image &image,const FunctionCode &code,U32 pc,U32 target,const State &s,
+                         const WinStackUse &use,U32 earliest,WinExtent &extent) {
         if (s.frame_unknown) return false;
         U64 mask=0;
         for (unsigned i=use.count;i<=slots;++i) {
@@ -3971,6 +3973,7 @@ struct WinStackCalls::Index {
         const auto cap=std::min(win64_read_limit-unsigned(std::popcount(mask)),extra_work);
         AbiBudget cost{cap};
         const bool reloaded=retained_slots(image,code,pc,mask,cost);
+        if (reloaded) extent=win64_stack_extent(image,target,use.count,cost.remaining);
         extra_work-=cap-cost.remaining;
         return reloaded;
     }
@@ -4015,8 +4018,8 @@ struct WinStackCalls::Index {
             !use.count || use.count>=slots || use.open || use.declared || use.physical || use.untyped ||
             use.gaps || use.vectors || use.floating || use.setters || use.relayed || use.check_return ||
             layout.encoded || layout.required || layout.unsupported_vectors || !audit.complete ||
-            audit.self_call || audit.escaped || audit.indexed ||
-            audit.bytes!=audit.needed || !code.local_dispatch_closed() ||
+            audit.self_call || audit.nonhome_escape || audit.indexed ||
+            (audit.escaped && audit.initial!=audit.bytes) || audit.bytes!=audit.needed || !code.local_dispatch_closed() ||
             !s.closed || s.skew || s.unbounded_store || s.duplicates ||
             s.common!=15 || s.recent!=15 || s.continuous!=15 || !s.argument(use.count).possible ||
             s.room!=snapshot->locals.space || s.frame_limit<int(s.room)) return false;
@@ -4035,9 +4038,20 @@ struct WinStackCalls::Index {
             (split && !object && s.clobber_from!=outside && s.clobber_from<int(first+8*use.count))) return false;
         if (!proof.match_inputs(s,layout) || !proof.prepared(s) || proof.holes || proof.missing ||
             proof.stale_bank || proof.shifted || proof.open_tail) return false;
-        // A non-unique writer without an independent frame role
-        // leaves the extent open. Verify every reaching store again.
-        if (split) {
+        auto extent=WinExtent::Open;
+        if (!split && !confirmed_saves(image,code,pc,target,s,use,earliest,extent)) return false;
+        // A separate frame object has no earlier argument-sized
+        // writer. Its boundary proof makes no post-call reload claim.
+        const bool open=!object && extent==WinExtent::Open;
+        proof.assumed_frame=extent==WinExtent::Assumed;
+        // An exposed home needs both initial input reads and an
+        // explicit check of every nested access to its address.
+        if (audit.escaped && !proof.assumed_frame) return false;
+        // If only the setup is certain, retain the individually
+        // observed positions without closing the argument list.
+        if (split || extent!=WinExtent::Bounded) {
+            if (!split && (!consumers(image,entry,target,proof,15,audit) ||
+                (s.clobber_from!=outside && s.clobber_from<int(first+8*use.count)))) return false;
             const auto &cfg=function_cfg(image,code);
             const auto at=cfg.index_at(pc);
             const auto cap=std::min(win64_read_limit,extra_work);
@@ -4066,7 +4080,7 @@ struct WinStackCalls::Index {
             }
             extra_work-=cap-cost.remaining;
             if (!exact) return false;
-        } else if (!confirmed_saves(image,code,pc,s,use,earliest)) return false;
+        }
         // Neither the saved site nor any other site in this owner may
         // vote for the shorter extent. Two independent owners must agree.
         auto other=proof.evidence(layout,s);
@@ -4076,8 +4090,8 @@ struct WinStackCalls::Index {
         other.required=15;
         bool longer=false;
         if (!accepts(image,target,entry,other,use.count,true,longer)) return false;
-        proof.restores_next=!split || object;
-        proof.use.physical=!proof.restores_next;
+        proof.restores_next=!open;
+        proof.use.physical=open;
         binding=proof;
         return true;
     }
