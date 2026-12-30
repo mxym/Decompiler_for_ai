@@ -180,6 +180,23 @@ MicroAccess MicroOp::gpr(unsigned id) const {
     return out;
 }
 
+MicroVectors MicroOp::vectors() const {
+    const auto m=ins->mnemonic;
+    if (m==ZYDIS_MNEMONIC_VZEROUPPER) return {};
+    if (m==ZYDIS_MNEMONIC_VZEROALL) return {0xffff};
+    if (restores_vector_state(m)) return {UINT32_MAX};
+    MicroVectors out;
+    for (unsigned i=0;i<operands.size();++i) {
+        const auto &v=operands[i];
+        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+        if (const auto id=xmm_id(v.reg.value);id>=0) {
+            out.written|=1u<<id;
+            if (!i && ins->operand_count_visible) out.primary=id;
+        }
+    }
+    return out;
+}
+
 MicroAccess MicroOp::low_vector(unsigned id) const {
     MicroAccess out;
     if (id>=32 || ins->mnemonic==ZYDIS_MNEMONIC_VZEROUPPER) return out;

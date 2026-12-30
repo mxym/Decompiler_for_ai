@@ -79,13 +79,7 @@ BraunSSA::BraunSSA(const View &view,unsigned &work,const Transfer &transfer) {
         const auto block=values[id].block;
         const auto first=view.bounds(block).first;
         auto pos=values[id].position;
-        Step step=Step::Pass;
-        while (pos>first) {
-            if (!work) { exhausted=true; step=Step::Barrier; break; }
-            --work;
-            step=transfer(--pos);
-            if (step!=Step::Pass) break;
-        }
+        const auto step=prefix(first,pos,work,transfer,&exhausted);
         if (step==Step::Write) {
             values[id]={Kind::Write,block,pos,0,0,id};
             continue;

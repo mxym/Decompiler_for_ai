@@ -1202,7 +1202,7 @@ struct CallerWrites {
         bool aliases_stack(const Instruction &op,Reload &reload,bool caller=false,
                            std::int64_t arguments=0,const ZydisDecodedOperand *isolated=nullptr,
                            bool tentative_store=false) {
-            const MicroOp micro{&op.ins,std::span(op.op).first(op.ins.operand_count),{}};
+            const auto micro=micro_op(op);
             const auto regs=micro.gprs();
             const auto mem=micro.memory();
             const auto m=op.ins.mnemonic;
@@ -1542,7 +1542,7 @@ struct CallerWrites {
                             descent=pos!=FunctionCFG::absent && probe<pos && cfg.owner[probe]==cfg.owner[pos] &&
                                 info && work.spend(96) && stack_descent(image,line.ip,*info.ins);
                         }
-                        if (MicroOp{&ins,std::span(op->op).first(ins.operand_count),{}}.gprs().written&0x31)
+                        if (micro_op(*op).gprs().written&0x31)
                             probe=FunctionCFG::absent;
                     }
                 }
@@ -3497,37 +3497,35 @@ bool register_parts(const Decoder &decoder,const Image &image,std::uint32_t begi
     const auto root=gpr_number(wanted);
     if (root<0 || root==4 || (width!=32 && width!=64) || path.empty() || out.lines.empty() ||
         image.go_code(begin)) return false;
-    std::array<U64,16> live{};
-    live[root]=fixed_width::low(width);
+    RegisterSet<U64,16> live;
+    live.need(root,fixed_width::low(width));
     std::vector<NativeLine> rows;
-    for (auto pos=path.size();pos && std::any_of(live.begin(),live.end(),[](U64 v){return v!=0;});) {
-        const auto ip=path[--pos];
+    const auto visit=[&](unsigned,std::uint32_t ip) {
         Instruction op;
         if (!decoder.read(image,ip,op) || opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
             op.ins.meta.category==ZYDIS_CATEGORY_RET) return false;
-        for (unsigned j=0;j<op.ins.operand_count;++j) {
-            const auto &dst=op.op[j];
-            if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            const auto reg=gpr_number(dst.reg.value);
-            if (reg<0 || !live[reg]) continue;
-            const auto shift=fixed_width::byte_shift(dst.reg.value);
-            const auto mask=fixed_width::low(dst.size)<<shift;
-            const auto write=dst.size==32 ? UINT64_MAX : mask;
-            const auto used=live[reg]&write;
+        const auto micro=micro_op(op);
+        for (auto pending=live.active&micro.gprs().written;pending;pending&=pending-1) {
+            const unsigned reg=std::countr_zero(pending);
+            const auto use=SSARegister{SSARegister::Bank::Gpr,reg,live[reg]}.access(micro);
+            const auto used=use.written;
             if (!used) continue;
-            if (j || reg==4 || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+            const auto &dst=op.op[0];
+            if (use.operand || reg==4 || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
                 op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins.operand_count_visible!=2 ||
                 (op.ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) return false;
+            const auto shift=fixed_width::byte_shift(dst.reg.value);
+            const auto mask=fixed_width::low(dst.size)<<shift;
             auto detail=" ; bits "+register_ranges(used);
             const auto &src=op.op[1];
             const auto m=op.ins.mnemonic;
-            live[reg]&=~used;
+            live.consume(reg,used);
             if ((m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX) &&
                 src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.actions==ZYDIS_OPERAND_ACTION_READ) {
                 const auto input=gpr_number(src.reg.value);
                 if (input<0 || input==4 || src.size>dst.size) return false;
                 const auto payload=mask&(fixed_width::low(src.size)<<shift);
-                live[input]|=((used&payload)>>shift)<<fixed_width::byte_shift(src.reg.value);
+                live.need(input,((used&payload)>>shift)<<fixed_width::byte_shift(src.reg.value));
                 if (used&~payload) detail+=" ; bits "+register_ranges(used&~payload)+" zeroed";
             } else if (m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 if (used&~mask) detail+=" ; bits "+register_ranges(used&~mask)+" zeroed";
@@ -3538,11 +3536,13 @@ bool register_parts(const Decoder &decoder,const Image &image,std::uint32_t begi
             // a self-copy reads its input before changing the output.
             break;
         }
-    }
-    if (rows.empty() || rows.front().rva!=out.lines.back().rva) return false;
-    for (unsigned i=0;i<live.size();++i) {
+        return true;
+    };
+    if (!BraunSSA::project_registers(path,[&]{return bool(live);},visit) ||
+        rows.empty() || rows.front().rva!=out.lines.back().rva) return false;
+    for (auto pending=live.active;pending;pending&=pending-1) {
+        const unsigned i=std::countr_zero(pending);
         const auto mask=live[i];
-        if (!mask) continue;
         const bool high=i<4 && mask==0xff00;
         const auto size=high || mask<=UINT8_MAX ? 8u : mask<=UINT16_MAX ? 16u : mask<=UINT32_MAX ? 32u : 64u;
         const auto part=register_part(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+i),size,high ? 1 : 0);
@@ -3558,9 +3558,8 @@ bool register_parts(const Decoder &decoder,const Image &image,std::uint32_t begi
     return true;
 }
 
-// Accumulate dependencies backwards in one pass. Each bit in active selects
-// a register; live holds its requested lanes. A spill contributes its source
-// at the store, after intervening register definitions have been passed.
+// Project the low lanes reaching a use. MemorySSA supplies spill events
+// at the defining store, never at the later load.
 class XmmTrace {
     const Decoder &decoder;
     const Image &image;
@@ -3570,8 +3569,7 @@ class XmmTrace {
     unsigned limit;
     OriginScan &scan;
     NativeAnswer out;
-    std::array<unsigned,32> live{};
-    std::uint32_t active=0;
+    RegisterSet<std::uint8_t> live;
     unsigned mask_work=128;
     struct Spill { unsigned pos,lanes; ZydisRegister source; };
     std::vector<Spill> spills;
@@ -3582,13 +3580,9 @@ class XmmTrace {
             return "xmm"+std::to_string(part.id)+(part.lanes==1 ? ".lo32" : ".lo64");
         return xmm_part(part);
     }
-    void need(unsigned id,unsigned lanes) {
-        live[id]|=lanes;
-        if (live[id]) active|=std::uint32_t{1}<<id;
-    }
-    void consume(unsigned id,unsigned lanes) {
-        live[id]&=~lanes;
-        if (!live[id]) active&=~(std::uint32_t{1}<<id);
+    void spill(Spill value) {
+        const auto at=std::ranges::lower_bound(spills,value.pos,{},&Spill::pos);
+        spills.insert(at,value);
     }
     void note(std::string_view reason) {
         if (out.scope.find(reason)==out.scope.npos) {out.scope+="; "; out.scope+=reason;}
@@ -3624,13 +3618,13 @@ class XmmTrace {
         const auto ip=path[pos];
         decode_apx(image.at(ip,true),image.pe.image_base+ip,&text,nullptr,&write);
         if (!write.known) {
-            consume(id,wanted);
+            live.consume(id,wanted);
             emit(ip,std::move(text));
             unknown("vector inputs unresolved");
             return;
         }
         if (!write.affected) return;
-        consume(id,write.affected);
+        live.consume(id,write.affected);
         if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
             text+=" ; "+part_name({id,write.affected});
         if (write.zero) text+=" ; "+part_name({id,write.zero})+" = 0";
@@ -3649,7 +3643,7 @@ class XmmTrace {
         using Role=ApxVector::Role;
         for (const auto &input:write.inputs) {
             if (input.role==Role::None) break;
-            if (input.role==Role::Vector) need(input.id,input.width);
+            if (input.role==Role::Vector) live.need(input.id,input.width);
             else if (slot && (input.role==Role::Base || input.role==Role::Index)) continue;
             else physical_integer(pos,input.id,input.width,
                     input.role==Role::Base ? "base: " : input.role==Role::Index ? "index: " : "value: ");
@@ -3676,7 +3670,7 @@ class XmmTrace {
                 if (byte || move.bits<length*8) return false;
                 if (move.vector<32) {
                     const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+move.vector);
-                    spills.push_back({static_cast<unsigned>(def.index),slice>>begin,reg});
+                    spill({static_cast<unsigned>(def.index),slice>>begin,reg});
                     return true;
                 }
                 if (move.source>=32) return false;
@@ -3703,7 +3697,7 @@ class XmmTrace {
             if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER || delta%4 || delta+length>16) return false;
             const auto reg=xmm_id(src.reg.value)>=0 ? src.reg.value : register_part(src.reg.value,length*8,delta);
             if (reg==ZYDIS_REGISTER_NONE) return false;
-            spills.push_back({static_cast<unsigned>(def.index),(slice>>begin)<<(delta/4),reg});
+            spill({static_cast<unsigned>(def.index),(slice>>begin)<<(delta/4),reg});
             return true;
         }
         if (auto fill=stack->fill_line(path,def,at,length*8)) {
@@ -3807,11 +3801,11 @@ class XmmTrace {
         CallSite site(path.first(pos),path[pos],reaches_entry,scan.callee_entry);
         site.source=scan.caller_cfg;
         site.numbers=scan.context.graph;
-        ResultFlow result{site,ResultFlow::Use::Vector,active&~saved};
+        ResultFlow result{site,ResultFlow::Use::Vector,live.active&~saved};
         site.project=(result.vectors&1) && scan.expand_returns && !scan.first_write_only;
         const bool valid=result.vectors && result.read(decoder,image,op.ins);
         if (result.vectors) note_call_effect(image,out,&scan,site,CallEffect::Unproved);
-        for (auto pending=active;pending;pending&=pending-1) {
+        for (auto pending=live.active;pending;pending&=pending-1) {
             const unsigned id=std::countr_zero(pending);
             const auto lanes=live[id];
             LaneWrites parts{15,0};
@@ -3828,7 +3822,7 @@ class XmmTrace {
             const unsigned defined=parts.defined&lanes;
             const unsigned unproved=parts.changed&lanes&~defined;
             if (!(defined|unproved)) continue;
-            consume(id,defined|unproved);
+            live.consume(id,defined|unproved);
             if (text.empty()) text=decoder.format(op,image.pe.image_base+path[pos]);
             text+=" ; "+part_name({id,defined|unproved})+" after call";
             if (!scan.xmm_bits && id==0 && defined && !(defined&~3u))
@@ -3882,53 +3876,48 @@ class XmmTrace {
             }
         }
         // These lanes are live before the call, even if the leaf also writes them.
-        for (auto part:inputs) need(part.id,part.lanes);
+        for (auto part:inputs) live.need(part.id,part.lanes);
     }
     void spill_inputs(unsigned pos,const Instruction *op) {
-        bool noted=false;
-        for (auto it=spills.begin();it!=spills.end();) {
-            if (it->pos!=pos) {++it;continue;}
-            if (!noted) {
-                const auto ip=path[pos];
-                std::string text;
-                if (op) text=decoder.format(*op,image.pe.image_base+ip);
-                else decode_apx_data(image.at(ip,true),image.pe.image_base+ip,&text);
-                emit(ip,"stack store: "+text);
-                noted=true;
-            }
-            const auto id=xmm_id(it->source);
-            if (id>=0) need(id,it->lanes);
-            else integer(pos,it->source,"value: ");
-            it=spills.erase(it);
-        }
+        if (spills.empty() || spills.back().pos!=pos) return;
+        const auto ip=path[pos];
+        std::string text;
+        if (op) text=decoder.format(*op,image.pe.image_base+ip);
+        else decode_apx_data(image.at(ip,true),image.pe.image_base+ip,&text);
+        emit(ip,"stack store: "+text);
+        do {
+            const auto value=spills.back();
+            spills.pop_back();
+            if (const auto id=xmm_id(value.source);id>=0) live.need(id,value.lanes);
+            else integer(pos,value.source,"value: ");
+        } while (!spills.empty() && spills.back().pos==pos);
     }
     // Inspect the exact definition reaching the mask use. Never follow
     // a transfer, an unmodelled restore, or a conditional overwrite.
-    std::optional<unsigned> previous_write(unsigned &pos,ZydisRegister reg,Instruction &op) {
-        const auto wanted=gpr_number(reg);
-        while (pos && mask_work) {
-            --pos;
-            --mask_work;
-            if (!decoder.read(image,path[pos],op) || opaque(op.ins) ||
-                fixed_width::literal_barrier(op.ins,image.pe.subsystem) || restores_vector_state(op.ins.mnemonic))
-                return {};
-            for (unsigned i=0;i<op.ins.operand_count;++i) {
-                const auto &v=op.op[i];
-                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                    (wanted<0 ? v.reg.value==reg : gpr_number(v.reg.value)==wanted) &&
-                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return i;
-            }
-        }
-        return {};
-    }
     std::optional<std::uint64_t> writemask(unsigned pos,ZydisRegister mask) {
-        Instruction move;
+        using Step=BraunSSA::Step;
         std::uint64_t kept=UINT64_MAX;
-        while (pos && mask_work) {
-            const auto found=previous_write(pos,mask,move);
-            if (!found || *found || move.op[0].reg.value!=mask ||
-                move.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) break;
-            const auto m=move.ins.mnemonic;
+        std::optional<std::uint64_t> value;
+        BraunSSA::prefix(0,pos,mask_work,[&](unsigned i) {
+            Instruction op;
+            if (!decoder.read(image,path[i],op) || opaque(op.ins) ||
+                fixed_width::literal_barrier(op.ins,image.pe.subsystem) || restores_vector_state(op.ins.mnemonic))
+                return Step::Barrier;
+            const auto micro=micro_op(op);
+            if (const auto wanted=gpr_number(mask);wanted>=0) {
+                const auto w=micro.gpr(wanted);
+                if (!w.written) return Step::Pass;
+                if (!w.operand && image.loader_unchanged(path[i],op.ins.length))
+                    if (auto n=direct_gpr_literal(op.ins,op.op)) value=*n&kept;
+                return Step::Write;
+            }
+            const auto dst=std::ranges::find_if(micro.operands,[&](const auto &v) {
+                return v.type==ZYDIS_OPERAND_TYPE_REGISTER && v.reg.value==mask &&
+                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE);
+            });
+            if (dst==micro.operands.end()) return Step::Pass;
+            if (dst!=micro.operands.begin() || dst->actions!=ZYDIS_OPERAND_ACTION_WRITE) return Step::Barrier;
+            const auto m=op.ins.mnemonic;
             switch (m) {
             case ZYDIS_MNEMONIC_KMOVB: case ZYDIS_MNEMONIC_KXORB: case ZYDIS_MNEMONIC_KXNORB:
                 kept&=UINT8_MAX; break;
@@ -3937,36 +3926,34 @@ class XmmTrace {
             case ZYDIS_MNEMONIC_KMOVD: case ZYDIS_MNEMONIC_KXORD: case ZYDIS_MNEMONIC_KXNORD:
                 kept&=UINT32_MAX; break;
             case ZYDIS_MNEMONIC_KMOVQ: case ZYDIS_MNEMONIC_KXORQ: case ZYDIS_MNEMONIC_KXNORQ: break;
-            default: unknown("mask value unresolved"); return {};
+            default: return Step::Barrier;
             }
-            if (move.op[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || move.op[1].actions!=ZYDIS_OPERAND_ACTION_READ)
-                break;
-            const auto src=move.op[1].reg.value;
-            emit(path[pos],"writemask: "+decoder.format(move,image.pe.image_base+path[pos]));
-            if (move.ins.operand_count_visible==3) {
-                if (move.op[2].type!=ZYDIS_OPERAND_TYPE_REGISTER || move.op[2].reg.value!=src) break;
+            const auto n=op.ins.operand_count_visible;
+            if ((n!=2 && n!=3) || op.op[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                op.op[1].actions!=ZYDIS_OPERAND_ACTION_READ) return Step::Barrier;
+            const auto src=op.op[1].reg.value;
+            emit(path[i],"writemask: "+decoder.format(op,image.pe.image_base+path[i]));
+            if (n==3) {
+                if (op.op[2].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.op[2].reg.value!=src) return Step::Barrier;
                 const bool ones=m==ZYDIS_MNEMONIC_KXNORB || m==ZYDIS_MNEMONIC_KXNORW ||
                                 m==ZYDIS_MNEMONIC_KXNORD || m==ZYDIS_MNEMONIC_KXNORQ;
-                return ones ? kept : 0;
+                value=ones ? kept : 0;
+                return Step::Write;
             }
-            if (move.ins.operand_count_visible!=2) break;
-            if (ZydisRegisterGetClass(src)==ZYDIS_REGCLASS_MASK) { mask=src; continue; }
-            if (gpr_number(src)<0) break;
-            integer(pos,src,"mask input: ");
-            const auto literal=previous_write(pos,src,move);
-            if (literal && !*literal && image.loader_unchanged(path[pos],move.ins.length))
-                if (auto value=direct_gpr_literal(move.ins,move.op)) return *value&kept;
-            return {};
-        }
-        unknown("mask value unresolved");
-        return {};
+            if (gpr_number(src)>=0) integer(i,src,"mask input: ");
+            else if (ZydisRegisterGetClass(src)!=ZYDIS_REGCLASS_MASK) return Step::Barrier;
+            mask=src;
+            return Step::Pass;
+        });
+        if (!value && gpr_number(mask)<0) unknown("mask value unresolved");
+        return value;
     }
-    void writer(unsigned pos,const Instruction &op,unsigned operand,unsigned id) {
+    void writer(unsigned pos,const Instruction &op,bool primary,unsigned id) {
         const unsigned wanted=live[id];
-        auto write=operand==0 ? xmm_write(op.ins,op.op,wanted) : XmmWrite{};
+        auto write=primary ? xmm_write(op.ins,op.op,wanted) : XmmWrite{};
         if (!write.known) write.affected=wanted;
         if (!write.affected) return;
-        consume(id,write.affected);
+        live.consume(id,write.affected);
         auto text=decoder.format(op,image.pe.image_base+path[pos]);
         if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
             text+=" ; "+part_name({id,write.affected});
@@ -3983,7 +3970,7 @@ class XmmTrace {
             if (src.type==ZYDIS_OPERAND_TYPE_MEMORY) memory(pos,op,src,lanes,text);
             if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
             const auto src_id=xmm_id(src.reg.value);
-            if (src_id>=0) need(static_cast<unsigned>(src_id),lanes);
+            if (src_id>=0) live.need(static_cast<unsigned>(src_id),lanes);
             else if (src.reg.value>=ZYDIS_REGISTER_AL && src.reg.value<=ZYDIS_REGISTER_R15) integer(pos,src.reg.value,"value: ");
             else unknown("register source unresolved");
         }
@@ -3995,42 +3982,43 @@ public:
         :decoder(decoder),image(image),entry(entry),path(path),reaches_entry(reaches_entry),limit(limit),scan(scan) {}
     NativeAnswer run(XmmPart part,std::string scope) {
         out.scope=part_name(part)+"; "+scope;
-        need(part.id,part.lanes);
-        for (unsigned pos=static_cast<unsigned>(path.size());pos && (active || !spills.empty());) {
-            --pos;
+        live.need(part.id,part.lanes);
+        const auto visit=[&](unsigned pos,std::uint32_t ip) {
             Instruction op;
-            if (!decoder.read(image,path[pos],op)) {
+            if (!decoder.read(image,ip,op)) {
                 ApxWrites effects;
-                if (decode_apx_data(image.at(path[pos],true),0,nullptr,&effects).length) {
-                    for (auto mask=active&effects.vectors;mask;mask&=mask-1)
-                        extended_writer(pos,std::countr_zero(mask),effects.address);
-                    if (!spills.empty()) spill_inputs(pos,nullptr);
-                    continue;
+                if (!decode_apx_data(image.at(ip,true),0,nullptr,&effects).length) {
+                    unknown("earlier vector sources unresolved");
+                    return false;
                 }
-                unknown("earlier vector sources unresolved");active=0;break;
-            }
-            if (opaque(op.ins)) {unknown("earlier vector sources unresolved");active=0;break;}
-            const auto m=op.ins.mnemonic;
-            if (restores_vector_state(m)) {
-                emit(path[pos],decoder.format(op,image.pe.image_base+path[pos]));unknown("restored vector state unresolved");active=0;break;
-            }
-            if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) call(pos,op);
-            else if (m==ZYDIS_MNEMONIC_VZEROALL) {
-                if (active&0xffffu) emit(path[pos],"vzeroall");
-                for (unsigned i=0;i<16;++i) consume(i,15);
-            } else if (m!=ZYDIS_MNEMONIC_VZEROUPPER) {
-                const auto before=active;
-                for (unsigned i=0;i<op.ins.operand_count;++i) {
-                    const auto &v=op.op[i];
-                    if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                    const auto id=xmm_id(v.reg.value);
-                    if (id>=0 && (before&(std::uint32_t{1}<<id)) && live[id]) writer(pos,op,i,id);
+                for (auto mask=live.active&effects.vectors;mask;mask&=mask-1)
+                    extended_writer(pos,std::countr_zero(mask),effects.address);
+                spill_inputs(pos,nullptr);
+            } else {
+                if (opaque(op.ins)) {unknown("earlier vector sources unresolved");return false;}
+                if (restores_vector_state(op.ins.mnemonic)) {
+                    emit(ip,decoder.format(op,image.pe.image_base+ip));
+                    unknown("restored vector state unresolved");
+                    return false;
                 }
+                if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) call(pos,op);
+                else if (op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL) {
+                    if (live.active&0xffffu) emit(ip,"vzeroall");
+                    live.clear_low();
+                } else {
+                    const auto defs=micro_op(op).vectors();
+                    for (auto ids=live.active&defs.written;ids;ids&=ids-1) {
+                        const unsigned id=std::countr_zero(ids);
+                        writer(pos,op,id==defs.primary,id);
+                    }
+                }
+                spill_inputs(pos,&op);
             }
-            if (!spills.empty()) spill_inputs(pos,&op);
-        }
+            return true;
+        };
+        if (!BraunSSA::project_registers(path,[&]{return live || !spills.empty();},visit)) return std::move(out);
         std::string incoming;
-        for (;active;active&=active-1) {
+        for (auto active=live.active;active;active&=active-1) {
             const unsigned id=std::countr_zero(active);
             if (!reaches_entry) {scan.xmm_pending.push_back({id,live[id]});continue;}
             if (!incoming.empty()) incoming+=", ";
@@ -4091,7 +4079,7 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,st
     }
     const auto &ins=op.ins;
     if (!ins.cpu_flags) return pending;
-    const auto flags=MicroOp{&ins,std::span(op.op).first(ins.operand_count),{}}.flags();
+    const auto flags=micro_op(op).flags();
     const auto changed=pending&flags.written;
     if (!changed) return pending;
     // Instructions with conditional or undefined flag writes do not establish
@@ -4248,7 +4236,7 @@ std::optional<StackTransfer::FrameEffect> closed_call_frame(const Decoder &outer
                           op.op[0].reg.value==ZYDIS_REGISTER_RBP;
             const bool restoring=bp && m==ZYDIS_MNEMONIC_POP;
             if (restoring && (sp!=save || ins.operand_width!=64)) return false;
-            const MicroOp micro{&ins,std::span(op.op).first(ins.operand_count),{}};
+            const auto micro=micro_op(op);
             if (save==Frame::unknown && micro.gpr(5).written) return false;
             const auto before=sp;
             const auto write=StackTransfer::apply(decoder,image,line.ip,op,state,false,false,nullptr,false);
@@ -4408,32 +4396,31 @@ std::optional<StackOrigin::Store::Literal> stored_literal(
         // A high slice of a full vector spill needs its own lane proof.
         // A scalar assignment can preserve those lanes or clear them.
         if (lanes) {
-            for (unsigned i=0;i<op.ins.operand_count;++i) {
-                const auto &dst=op.op[i];
-                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(dst.reg.value)!=xmm_id(reg) ||
-                    !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                if (i || !op.ins.operand_count_visible || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
-                const auto effect=xmm_write(op.ins,op.op,lanes);
-                // A split store can supply an unaligned slice of an
-                // immutable vector. A later zeroed lane would make the
-                // old bytes stale, so require the entire slice here.
-                if (bits<=64 && byte*8+bits<=128 && lanes==requested_lanes &&
-                    effect.known && !effect.masked && effect.affected==lanes &&
-                    xmm_full_copy(op.ins) && xmm_load_copy(op.ins,op.op) &&
-                    op.op[1].size==128 && op.op[1].mem.base==ZYDIS_REGISTER_RIP) {
-                    const auto addr=xref::static_address(image,ip,op.ins,op.op[1]);
-                    if (!addr || *addr>UINT32_MAX-15 || !image.readonly_section(*addr,16)) return {};
-                    // Keep the checked word inside the original load,
-                    // including a slice ending at its final byte.
-                    const unsigned at=std::min(byte,8u);
-                    if (const auto value=image.fixed_word(*addr+at,64))
-                        return StackOrigin::Store::Literal{ip,*value>>((byte-at)*8)};
-                    return {};
-                }
-                if (!effect.known || effect.masked || (effect.affected&~effect.zero)) return {};
-                lanes&=~effect.zero;
-                if (!lanes) return StackOrigin::Store::Literal{ip,0};
+            const auto id=xmm_id(reg);
+            if (id<0) return {};
+            const auto defs=micro_op(op).vectors();
+            if (!(defs.written&(1u<<id))) continue;
+            if (defs.primary!=unsigned(id) || (op.op[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
+            const auto effect=xmm_write(op.ins,op.op,lanes);
+            // A split store can supply an unaligned slice of an
+            // immutable vector. A later zeroed lane would make the
+            // old bytes stale, so require the entire slice here.
+            if (bits<=64 && byte*8+bits<=128 && lanes==requested_lanes &&
+                effect.known && !effect.masked && effect.affected==lanes &&
+                xmm_full_copy(op.ins) && xmm_load_copy(op.ins,op.op) &&
+                op.op[1].size==128 && op.op[1].mem.base==ZYDIS_REGISTER_RIP) {
+                const auto addr=xref::static_address(image,ip,op.ins,op.op[1]);
+                if (!addr || *addr>UINT32_MAX-15 || !image.readonly_section(*addr,16)) return {};
+                // Keep the checked word inside the original load,
+                // including a slice ending at its final byte.
+                const unsigned at=std::min(byte,8u);
+                if (const auto value=image.fixed_word(*addr+at,64))
+                    return StackOrigin::Store::Literal{ip,*value>>((byte-at)*8)};
+                return {};
             }
+            if (!effect.known || effect.masked || (effect.affected&~effect.zero)) return {};
+            lanes&=~effect.zero;
+            if (!lanes) return StackOrigin::Store::Literal{ip,0};
             continue;
         }
         // A 32-bit copy can define the entire requested high field even
@@ -5618,15 +5605,9 @@ struct SavedInput {
             result=CallEffect::Unproved;
             return false;
         }
-        const MicroOp micro{&ins,std::span(op.op).first(ins.operand_count),{}};
+        const auto micro=micro_op(op);
         if (vector) {
-            if (m==ZYDIS_MNEMONIC_VZEROALL) row.changed=0xffff;
-            else if (m!=ZYDIS_MNEMONIC_VZEROUPPER)
-                for (const auto &v:micro.operands)
-                    if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
-                        const auto r=xmm_id(v.reg.value);
-                        if (r>=0) row.changed|=1u<<r;
-                    }
+            row.changed=micro.vectors().written;
             if (row.changed&(1u<<wanted)) {
                 const auto access=micro.low_vector(wanted);
                 if (!(access.written&lanes)) row.changed&=~(1u<<wanted);
@@ -6266,11 +6247,11 @@ struct CallFootprint {
         if (restores_vector_state(m) || (!tracked_leaf_op(op.ins,false) && !vector_exit && !bits &&
             cat!=ZYDIS_CATEGORY_PREFETCH && cat!=ZYDIS_CATEGORY_PREFETCHWT1 && !repeat_destination(op)))
             return false;
-        const MicroOp micro{&op.ins,std::span(op.op).first(op.ins.operand_count),{}};
+        const auto micro=micro_op(op);
         const auto gprs=micro.gprs();
         if (gprs.written&(1u<<4)) return false;
         changed|=gprs.written;
-        unsigned vectors=m==ZYDIS_MNEMONIC_VZEROALL ? 0xffffu : 0u;
+        const auto vectors=micro.vectors().written;
         for (unsigned j=0;j<op.ins.operand_count;++j) {
             const auto &v=op.op[j];
             if (query.unused_vectors && unused && (v.type==ZYDIS_OPERAND_TYPE_REGISTER ||
@@ -6281,10 +6262,6 @@ struct CallFootprint {
             const auto write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
             if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
                 if (parent(v.reg.value)==ZYDIS_REGISTER_RSP) stack_address=true;
-                if (write) {
-                    const auto id=xmm_id(v.reg.value);
-                    if (id>=0) vectors|=1u<<id;
-                }
             } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 if (tail_exit && write) return false;
                 if (write && local_frame_write(op,v,-depth)) continue;

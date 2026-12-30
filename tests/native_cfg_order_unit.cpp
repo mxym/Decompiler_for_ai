@@ -2,6 +2,7 @@
 #include "native_function.hpp"
 #include "native_compact_rows.hpp"
 #include "native_exception.hpp"
+#include "native_xmm.hpp"
 #include "native_dominance.hpp"
 #include "native_liveness.hpp"
 #include "native_input_ssa.hpp"
@@ -51,6 +52,41 @@ void tree_intervals() {
             if (i && i<j && a.parent==b.parent) require(b.first+b.count<=a.first,"unwind sibling order");
         }
     }
+}
+
+void vector_definitions() {
+    using Step=BraunSSA::Step;
+    unsigned before=9,work=4;
+    bool bounded=false;
+    auto writer=[](unsigned i) {return i==6 || i==3 ? Step::Write : Step::Pass;};
+    require(BraunSSA::prefix(3,before,work,writer,&bounded)==Step::Write && before==6 && work==1,
+            "first local definition");
+    require(BraunSSA::prefix(3,before,work,writer,&bounded)==Step::Barrier && before==5 && !work && bounded,
+            "linear projection limit");
+    work=2;
+    require(BraunSSA::prefix(4,before,work,writer)==Step::Pass && before==4 && work==1,"block fence");
+    RegisterSet<std::uint8_t> live;
+    for (unsigned i=0;i<32;++i) {
+        live.need(i,15);
+        live.consume(i,3);
+        require(live[i]==12,"retain upper lanes");
+    }
+    live.clear_low();
+    require(live.active==0xffff0000u && live[15]==0 && live[16]==12,"upper physical registers survive");
+    const auto verify=[&](std::initializer_list<std::uint8_t> bytes,unsigned ids,unsigned primary) {
+        MicroInstruction ins{};
+        require(intel_decoder().read_data_selected({bytes.begin(),bytes.size()},ins.ins,ins.op),"vector decode");
+        const auto micro=micro_op(ins);
+        const auto writes=micro.vectors();
+        require(writes.written==ids && writes.primary==primary,"vector destinations");
+        for (unsigned id=0;id<32;++id)
+            require(bool(micro.low_vector(id).written)==bool(ids&(1u<<id)),"SSA vector writer");
+    };
+    verify({0xc5,0xf8,0x77},0,UINT32_MAX); // vzeroupper
+    verify({0xc5,0xfc,0x77},0xffff,UINT32_MAX);
+    verify({0x66,0x0f,0x6f,0xca},2,1);
+    verify({0x66,0x0f,0x7f,0x14,0x24},0,UINT32_MAX);
+    verify({0x62,0x01,0x7c,0x08,0x28,0xfe},1u<<31,31);
 }
 
 void transfer_arrivals() {
@@ -911,6 +947,7 @@ int main() {
     try {
         compact_coordinates();
         tree_intervals();
+        vector_definitions();
         transfer_arrivals();
         value_domains();
         arithmetic_states();

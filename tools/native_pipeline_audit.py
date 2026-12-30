@@ -580,12 +580,33 @@ def joint_consumers(data):
     actions = ("index_subtrees(0,", "return steps[v-1].parent;", "TreeSlots{tree[v].begin,tree[v].size}",
                "map.describe(path,node.begin,node.begin+node.size)", "map.state_order(fn.entry_end)",
                "map.state_order(end)", "map.ranks.begin()", "ProofQueue<ExitState,", "visited.admit(s.ip,",
+               "return state<steps.size() ? tree[state+1].begin : UINT32_MAX;",
+               "if (visited.size==before) return xref::TransferSite{};",
                "v.continuation==s.continuation && v.zero==s.zero", "TransferFrontier<ExitState> work",
                "work.schedule({pc,0,0})", "work.schedule({*direct,continuation,", "work.run(im,nullptr,locate,apply)")
     if ("resume-state" in shared and all(w in eh for w in actions) and not any(w in eh for w in old)
             and "index_subtrees(1," in dom and "up.size+=node.size;" in dom
             and "at(v).first+=at(parent(v)).first" in dom):
         shared["action-state"] = "ProofQueue+TransferFrontier+index_subtrees"
+    # The vector projection owns annotations and memory events, not a
+    # separate backwards scan, lane bitmap or register writer enumerator.
+    registers = data.get(filename("register_ssa"), "")
+    prefix = data.get(filename("register_ssa.hpp"), "")
+    simd = data.get(filename("xmm.hpp"), "")
+    micro = data.get(filename("micro_ir"), "")
+    old = ("std::array<unsigned,32> live{};", "previous_write(unsigned &pos", "while (pos && mask_work)",
+           "pos && (active || !spills.empty())", "for (auto it=spills.begin();it!=spills.end();)")
+    uses = ("RegisterSet<std::uint8_t> live;", "BraunSSA::prefix(0,pos,mask_work,", "micro.gpr(wanted)",
+            "BraunSSA::project_registers(path,[&]{return live || !spills.empty();},visit)",
+            "BraunSSA::project_registers(path,[&]{return bool(live);},visit)", "live.active&defs.written", "writer(pos,op,id==defs.primary,id)",
+            "live.clear_low()", "row.changed=micro.vectors().written", "const auto vectors=micro.vectors().written",
+            "spills.back().pos!=pos", "stack->find(pos,at,length*8,", "MemoryTrace writes;")
+    if (all(w in local for w in uses) and not any(w in local for w in old)
+            and "WinVectorInputs : RegisterSet<std::uint16_t>" in simd and "MicroVectors MicroOp::vectors()" in micro
+            and "return pending() ? Step::Pass : Step::Write;" in prefix
+            and "const auto step=transfer(--before);" in prefix and "prefix(first,pos,work,transfer,&exhausted)" in registers
+            and "SSARegister::Bank::LowVector,part.id,part.lanes" in flow and "BraunSSA ssa(cfg,entry,before,remaining,image,reg," in flow):
+        shared["vector-origin"] = "BraunSSA+MicroOp+RegisterSet+MemoryTrace"
     return shared
 
 

@@ -1,5 +1,5 @@
 #pragma once
-#include "native_decode.hpp"
+#include "native_micro_ir.hpp"
 #include <array>
 #include <optional>
 #include <string_view>
@@ -25,30 +25,21 @@ bool xmm_constant_mask(const ZydisDecodedInstruction &ins,const ZydisDecodedOper
 // XMM4 and XMM5 are volatile temporaries in Win64 but argument
 // registers under vectorcall. Keep one bit per byte so an implicit
 // merge by PINSRW is distinct from a later read of a stale word.
-struct WinVectorInputs {
-    std::array<std::uint16_t,32> bytes{};
-    std::uint32_t active=0;
-    explicit operator bool() const { return active!=0; }
-    bool operator==(const WinVectorInputs &) const=default;
+struct WinVectorInputs : RegisterSet<std::uint16_t> {
     static WinVectorInputs entry() {
         WinVectorInputs r;
         r.set(4,65535);
         r.set(5,65535);
         return r;
     }
-    void set(unsigned id,unsigned value) {
-        bytes[id]=static_cast<std::uint16_t>(value);
-        if (bytes[id]) active|=1u<<id;
-        else active&=~(1u<<id);
-    }
     void join(const WinVectorInputs &other);
     bool covers(const WinVectorInputs &other) const;
     bool transferred() const { return (active&~0x30u)!=0; }
-    bool returned() const { return bytes[0]!=0; }
+    bool returned() const { return parts[0]!=0; }
     WinVectorInputs retained(unsigned mask) const {
         WinVectorInputs r;
-        if (mask&16) r.set(4,bytes[4]);
-        if (mask&32) r.set(5,bytes[5]);
+        if (mask&16) r.set(4,parts[4]);
+        if (mask&32) r.set(5,parts[5]);
         return r;
     }
 };

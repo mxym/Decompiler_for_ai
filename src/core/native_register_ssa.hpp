@@ -25,6 +25,30 @@ public:
     using Id=unsigned;
     static constexpr Id unknown=0,entry=1;
     enum class Step { Pass, Write, Barrier };
+    // Resolve the first reaching definition in one block. A linear
+    // projection has the same transfer and charging rules as a phi arm.
+    static Step prefix(unsigned first,unsigned &before,unsigned &work,auto &&transfer,bool *bounded=nullptr) {
+        while (before>first) {
+            if (!work) {
+                if (bounded) *bounded=true;
+                return Step::Barrier;
+            }
+            --work;
+            const auto step=transfer(--before);
+            if (step!=Step::Pass) return step;
+        }
+        return Step::Pass;
+    }
+    // A known linear history is charged by its caller. Stream it once
+    // for all requested register parts, including deferred spill events.
+    static bool project_registers(std::span<const std::uint32_t> path,auto pending,auto visit) {
+        if (!pending()) return true;
+        auto before=static_cast<unsigned>(path.size()),work=before;
+        return prefix(0,before,work,[&](unsigned i) {
+            if (!visit(i,path[i])) return Step::Barrier;
+            return pending() ? Step::Pass : Step::Write;
+        })!=Step::Barrier;
+    }
     enum class Kind { Unknown, Entry, Write, Phi };
     struct Value {
         Kind kind=Kind::Unknown;

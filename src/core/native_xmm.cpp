@@ -346,7 +346,7 @@ bool xmm_constant_mask(const ZydisDecodedInstruction &ins,const ZydisDecodedOper
 void WinVectorInputs::join(const WinVectorInputs &other) {
     for (auto pending=other.active;pending;pending&=pending-1) {
         const auto i=std::countr_zero(pending);
-        bytes[i]|=other.bytes[i];
+        parts[i]|=other.parts[i];
     }
     active|=other.active;
 }
@@ -354,7 +354,7 @@ bool WinVectorInputs::covers(const WinVectorInputs &other) const {
     if (other.active&~active) return false;
     for (auto pending=other.active;pending;pending&=pending-1) {
         const auto i=std::countr_zero(pending);
-        if (other.bytes[i]&~bytes[i]) return false;
+        if (other[i]&~parts[i]) return false;
     }
     return true;
 }
@@ -389,14 +389,13 @@ unsigned element_bytes(unsigned width,std::uint64_t index) {
 
 bool win64_extended_xmm_read(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,
                              WinVectorInputs &live) {
-    if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL)
-        for (unsigned i=0;i<16;++i) live.set(i,0);
+    if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL) live.clear_low();
     if (!live || !ins.operand_count_visible) return false;
     unsigned mentions=0;
     for (unsigned i=0;i<ins.operand_count_visible;++i) {
         if (v[i].type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
         const auto x=xmm_id(v[i].reg.value);
-        if (x>=0 && live.bytes[x]) mentions|=1u<<i;
+        if (x>=0 && live[x]) mentions|=1u<<i;
     }
     if (!mentions) return false;
     const bool vector_dest=v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(v[0].reg.value)>=0 &&
@@ -411,13 +410,13 @@ bool win64_extended_xmm_read(const ZydisDecodedInstruction &ins,const ZydisDecod
             const int old=xmm_id(v[n-3].reg.value);
             if (old>=0) {
                 live.set(xmm_id(v[0].reg.value),
-                         live.bytes[old]&~element_bytes(insert,v[n-1].imm.value.u));
+                         live[old]&~element_bytes(insert,v[n-1].imm.value.u));
                 return false;
             }
         }
         const auto extract=extract_width(ins.mnemonic);
         if (extract && n==3 && (mentions&2) && v[1].size==128)
-            return (live.bytes[xmm_id(v[1].reg.value)]&element_bytes(extract,v[2].imm.value.u))!=0;
+            return (live[xmm_id(v[1].reg.value)]&element_bytes(extract,v[2].imm.value.u))!=0;
     }
     // CVTSI2SD followed by MOVAPS transfers two unmodified upper
     // lanes. Defer only those lanes, keeping them observable after
@@ -426,7 +425,7 @@ bool win64_extended_xmm_read(const ZydisDecodedInstruction &ins,const ZydisDecod
         v[0].size==128 && v[1].size==128 && xmm_full_copy(ins) && !masked(ins) &&
         v[0].actions==ZYDIS_OPERAND_ACTION_WRITE) {
         const auto dst=xmm_id(v[0].reg.value),src=xmm_id(v[1].reg.value);
-        const auto old=live.bytes[src];
+        const auto old=live[src];
         if (!(old&15u)) {
             live.set(dst,old);
             return false;
@@ -438,14 +437,14 @@ bool win64_extended_xmm_read(const ZydisDecodedInstruction &ins,const ZydisDecod
         // Implicit upper-lane preservation is not itself a consumption.
         const auto read=effect.known ? effect.inputs[i] :
             (v[i].actions&ZYDIS_OPERAND_ACTION_MASK_READ) ? xmm_use_lanes(ins,v,x) : 0u;
-        if (live.bytes[x]&dword_bytes(read)) return true;
+        if (live[x]&dword_bytes(read)) return true;
     }
     if ((mentions&1) && vector_dest && !effect.masked &&
         !(v[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) {
         const auto kill=constant ? 15u : effect.known ? effect.affected :
             v[0].actions==ZYDIS_OPERAND_ACTION_WRITE && v[0].size>=128 ? 15u : 0u;
         const auto dst=xmm_id(v[0].reg.value);
-        live.set(dst,live.bytes[dst]&~dword_bytes(kill));
+        live.consume(dst,dword_bytes(kill));
     }
     return false;
 }

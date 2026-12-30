@@ -1,9 +1,32 @@
 #pragma once
 #include "native_decode.hpp"
+#include <array>
 
 namespace dfa::native {
 struct FunctionCode;
 struct FunctionOp;
+
+// One active bit per physical register. Each consumer requests a
+// hardware slice in bits (GPR), bytes (ABI) or dword lanes (vector).
+template<class Mask,unsigned Count=32> struct RegisterSet {
+    static_assert(Count>=16 && Count<=32);
+    std::array<Mask,Count> parts{};
+    std::uint32_t active=0;
+    bool operator==(const RegisterSet &) const=default;
+    explicit operator bool() const { return active!=0; }
+    Mask operator[](unsigned id) const { return parts[id]; }
+    void set(unsigned id,std::uint64_t value) {
+        parts[id]=static_cast<Mask>(value);
+        if (parts[id]) active|=1u<<id;
+        else active&=~(1u<<id);
+    }
+    void need(unsigned id,std::uint64_t mask) { set(id,parts[id]|mask); }
+    void consume(unsigned id,std::uint64_t mask) { set(id,parts[id]&~mask); }
+    void clear_low() {
+        for (unsigned i=0;i<16;++i) parts[i]=0;
+        active&=0xffff0000u;
+    }
+};
 
 // GPR masks are physical bits in the enclosing register, including the
 // high half cleared by a 32-bit write. Low vector masks are four lanes
@@ -19,6 +42,9 @@ struct MicroFlags {
 };
 struct MicroRegisters {
     std::uint32_t read=0,written=0,wide=0;
+};
+struct MicroVectors {
+    std::uint32_t written=0,primary=UINT32_MAX;
 };
 struct MicroMemory {
     bool reads=false,writes=false,conditional=false;
@@ -59,9 +85,13 @@ struct MicroOp {
     MicroAccess gpr(unsigned id) const;
     MicroAccess low_vector(unsigned id) const;
     MicroRegisters gprs() const;
+    MicroVectors vectors() const;
     MicroMemory memory() const;
     MicroFlags flags() const;
 };
+inline MicroOp micro_op(const MicroInstruction &row) {
+    return {&row.ins,std::span(row.op).first(row.ins.operand_count),{}};
+}
 
 struct MicroIR {
     MicroIR()=default;
