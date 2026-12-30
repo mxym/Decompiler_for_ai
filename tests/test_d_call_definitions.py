@@ -760,6 +760,21 @@ def object_tails(exe, path):
             for page in submissions(exe, path, body, first, other):
                 assert ("sub_1000(" in page) == closes, (load, guard, page)
 
+    # Two identical preparations are not independent proof of arity.
+    # A computed local destination can read a third, unprepared register
+    # even though a separate path reaches the ordinary return.
+    for jump, setup in (("89d0 4801c8 ffe0", "488d0d ba01000000"),
+                        ("ff24d1", "488d0d ba01000000"),
+                        ("89d0 ffe0", "488d15 b909000000")):
+        arm = B(jump)
+        body = B("85c9 74") + bytes([len(arm)]) + arm + B("31c0 c3")
+        body = body.ljust(64, b"\xcc") + B("89c8 4401c0 c3")
+        def prepare(at):
+            head, value = setup.split()
+            dest = 0x2000 if jump == "ff24d1" else 0x1040 - (jump != "89d0 ffe0")
+            return B(head) + struct.pack("<i", dest-at-11) + B(value)
+        for page in submissions(exe, path, body, prepare(0x1050), prepare(0x1070)):
+            assert "sub_1000(" not in page, (jump, page)
 
 
 def dispatch_inputs(exe, path):

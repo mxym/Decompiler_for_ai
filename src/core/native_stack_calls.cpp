@@ -3162,6 +3162,7 @@ struct WinStackCalls::Index {
     unsigned work=16384,extra_work=8192,stack_peers=12;
     unsigned buffer_work=4096,address_work=2048;
     unsigned register_work=24576,register_peers=16,forward_work=12288,path_work=6144;
+    unsigned table_work=16*win64_read_limit;
 
     // Charge every site, including hits in the image's read / peer
     // caches. A short, frequently repeated callee must not be penalized
@@ -3219,6 +3220,15 @@ struct WinStackCalls::Index {
         allocate_work();
     }
 
+    static WinPathInputs bounds(const WinRegisterSetup &s) {
+        WinPathInputs inputs;
+        for (unsigned i=0;i<4;++i) if ((s.literals&(1u<<i)) && s.fresh[i]==64) {
+            inputs.mask|=1u<<i;
+            inputs.values[i]=s.integer[i];
+        }
+        return inputs;
+    }
+
     // Some scalar parameters travel through a home or a private
     // stack temporary indexed by another parameter. Specialize the
     // address arithmetic only when a concrete caller supplies that
@@ -3228,11 +3238,7 @@ struct WinStackCalls::Index {
         if (!all.indexed || !s.literals || s.stack || s.duplicates || all.returned_storage ||
             all.escaped || all.self_call || layout.entry_reads || layout.stack_use.physical ||
             std::ranges::any_of(all.bytes,[](Byte v){return v!=0;})) return {};
-        WinPathInputs inputs;
-        for (unsigned i=0;i<4;++i) if ((s.literals&(1u<<i)) && s.fresh[i]==64) {
-            inputs.mask|=1u<<i;
-            inputs.values[i]=s.integer[i];
-        }
+        const auto inputs=bounds(s);
         if (!inputs.mask || path_work<=384) return {};
         --path_work;
         const auto reads=win64_path_reads(image,target,path_work,inputs);
@@ -3304,7 +3310,13 @@ struct WinStackCalls::Index {
         // A normal exit on one arm cannot settle a register prefix
         // when an indirect jump could reach another local block. An
         // independent walk of every arm can discharge the uncertainty.
-        if (layout.open_dispatch && !reads.complete) return {};
+        if (layout.open_dispatch && !reads.complete) {
+            if (!table_work || reads.conflict) return {};
+            --table_work;
+            const auto inputs=s.duplicates ? WinPathInputs{} : bounds(s);
+            reads=win64_table_reads(image,target,table_work,inputs);
+            if (!reads.complete) return {};
+        }
         if (layout.empty_trial && layout.resolved && layout.fresh_result && layout.closed_stack &&
             !layout.count && !layout.unresolved && !reads.complete && !reads.normal && !reads.conflict)
             reads=win64_unframed_return(image,target,register_work);

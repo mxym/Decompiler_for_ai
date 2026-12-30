@@ -173,6 +173,10 @@ struct WinPathInputs {
     bool operator==(const WinPathInputs &) const = default;
 };
 WinEntryReads win64_path_reads(const Image &,std::uint32_t target,unsigned &work,const WinPathInputs &);
+// Complete a private graph and walk all verified arms using the same
+// entry-transfer rules. A literal bound belongs only to this caller.
+WinEntryReads win64_table_reads(const Image &,std::uint32_t target,unsigned &work,
+                                const WinPathInputs &bounds={});
 struct FunctionCode;
 std::uint8_t win64_residual_inputs(const Image &,std::uint32_t ip,const ZydisDecodedInstruction &,
                                    const ZydisDecodedOperand *,std::uint8_t pending);

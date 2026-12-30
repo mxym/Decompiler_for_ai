@@ -5425,6 +5425,29 @@ struct InputTransfer : InputConclusion {
             !unknown_jump && !open_tail && !direct_tail && !self_call;
     }
 
+    bool covered_dispatch(const WinCallTrial &trial) const {
+        if (!unknown_jump || !computed_exit) return true;
+        // Several agreeing callers still cannot rule out an extra
+        // position on an undiscovered arm. Require coverage without
+        // a caller-specific bound before publishing a candidate.
+        constexpr unsigned allowance=16*win64_read_limit;
+        unsigned left=allowance;
+        auto all=cached_stack_reads(image,base,left);
+        if (!all.complete) all=win64_table_reads(image,base,left);
+        budget.reviews+=allowance-left;
+        if ((!all.complete && (!all.registers_only || trial.stack[0])) ||
+            !all.normal || all.conflict || all.returned_storage) return false;
+        for (unsigned i=0;i<4;++i) {
+            const bool vector=trial.vectors&(1u<<i);
+            if (!all.complete && (all.saved_home&(1u<<i)) && (!trial.bits[i] || vector)) return false;
+            if ((all.gpr[i] && (vector || std::bit_width(all.gpr[i])*8u>trial.bits[i])) ||
+                (all.xmm[i] && (!vector || std::bit_width(all.xmm[i])*32u>trial.bits[i]))) return false;
+        }
+        for (unsigned i=0;i<trial.stack.size();++i)
+            if (std::bit_width(all.bytes[i])*8u>trial.stack[i]) return false;
+        return true;
+    }
+
     // A function can return its destination pointer or leave a branch
     // unresolved while still proving specific entry reads. Preserve the
     // ABI positions for a caller with a real frame and matching writes.
@@ -5432,7 +5455,6 @@ struct InputTransfer : InputConclusion {
     WinCallTrial physical_candidate() const {
         const bool interrupted=!normal_exit && !exhausted && !open_tail && !direct_tail;
         if (!physical_ready || depth || unix_abi || layout || extended || shared_lifetime || leaf_only ||
-            (unknown_jump && computed_exit) ||
             output_destination() ||
             (high_reads&~low_reads) || stack_argument_address || reused_homes || scratch_homes ||
             (pending_vectors&~scalar_vectors) || (scalar_vectors&~typed_vectors) ||
@@ -5494,6 +5516,7 @@ struct InputTransfer : InputConclusion {
                 if (r.xmm[i] || r.consumed[i] || r.gpr[i]!=(1u<<(trial.bits[i]/8))-1 ||
                     (r.demanded[i]&~r.gpr[i])) return {};
         }
+        if (!covered_dispatch(trial)) return {};
         trial.site_only=true;
         return trial;
     }
@@ -5555,7 +5578,7 @@ struct InputTransfer : InputConclusion {
     // In particular a late failed path, an unused interior argument and
     // a missing scalar type are three different observations. An open
     // summary is never offered to recursive analysis as a prototype.
-    WinStackUse stack_use() const {
+    WinStackUse stack_use(const WinStackUse &before) {
         if (depth || unix_abi || layout || shared_lifetime || leaf_only ||
             inconsistent_decode || (high_reads&~low_reads) ||
             (written_slots && std::bit_width(written_slots)>stack_bytes.slots()) ||
@@ -5586,6 +5609,13 @@ struct InputTransfer : InputConclusion {
             // bytes of an integer. Keep such a slot out of this pass.
             if (width && (StackMask::bytes(8*i,width/8)&~stack_bytes)) return {};
             use.stack[i]=width;
+        }
+        // An incomplete table replay can corroborate a stack bank
+        // read before dispatch. It cannot add an arm-only position
+        // or change the extent after a bad stack join.
+        if (!dispatches.empty() && !physical_ready) {
+            if (!before.count || before.stack!=use.stack || !closed_dispatches()) return {};
+            use.open=true;
         }
         use.floating=static_cast<std::uint16_t>(stack_scalars.mask(use.stack));
         for (unsigned i=0;i<4;++i) {
@@ -5618,8 +5648,8 @@ struct InputTransfer : InputConclusion {
         return use;
     }
 
-    void revise_context(Budget &work,bool independent=true) const {
-        work.refine_stack(stack_use(),independent);
+    void revise_context(Budget &work,bool independent=true) {
+        work.refine_stack(stack_use(work.stack_use),independent);
         const auto trial=physical_candidate();
         if (trial) {
             const auto floating=trial.stack[0] ? static_cast<std::uint16_t>(stack_scalars.mask(trial.stack)) : 0;
@@ -6132,6 +6162,7 @@ struct InputTransfer : InputConclusion {
             for (unsigned i=0;i<result.count;++i)
                 result.trial.bits[i]=static_cast<std::uint8_t>(result.bits[i]);
             result.trial.peers=true;
+            if (!covered_dispatch(result.trial)) result.trial={};
         }
         return summary(result);
     }
@@ -6487,7 +6518,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         probe.revise_context(budget);
     else if (!depth && result.inputs.trial.stack[0] && !result.inputs.encoded &&
              piece && piece->win64_unwind && piece->entry_end==piece->end)
-        budget.refine_stack(probe.stack_use(),true);
+        budget.refine_stack(probe.stack_use(budget.stack_use),true);
     result.deferred_stop=probe.deferred_stop && !probe.input_conflict && !probe.inconsistent_decode &&
         !probe.displaced && !probe.return_storage && !probe.indirect_return_storage && !probe.unknown_jump &&
         (!depth || probe.normal_exit);
@@ -6823,7 +6854,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             !result.inputs.trial && !result.inputs.encoded && !result.inputs.caller_trial)
             extended->revise_context(budget,!extra.cycles);
         else if (budget.stack_use && result.inputs.trial.stack[0])
-            budget.refine_stack(extended->stack_use(),!extra.cycles);
+            budget.refine_stack(extended->stack_use(budget.stack_use),!extra.cycles);
         if (return_replay) {
             if (!more.inputs.trial || extra.cycles || extended->uncertain_flow || extended->exhausted ||
                 extended->unknown_jump || extended->bounded_callee || extended->self_call ||

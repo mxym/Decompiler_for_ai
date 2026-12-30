@@ -6,6 +6,7 @@
 #include "native_known_query.hpp"
 #include "native_stack_reads.hpp"
 #include "native_stack_calls.hpp"
+#include "native_switch.hpp"
 #include "native_stack_mask.hpp"
 #include "native_stack_scalars.hpp"
 #include "native_winapi.hpp"
@@ -965,7 +966,8 @@ struct EntryFlow {
         void split() { reg=-1; seen=0; formed={}; }
     } pointer;
     bool late_index=false,padded_import=false,base_status=false,unframed=false;
-    bool table_tail=false,terminal_pad=false;
+    bool table_tail=false,terminal_pad=false,fixed_tables=false;
+    bool possible_input_read=false;
     std::map<unsigned,Entry> deferred;
     std::map<U32,int> recursive;
     bool recursive_conflict=false,other_transfer=false,first_address=false;
@@ -1542,6 +1544,11 @@ struct EntryFlow {
         const auto m=ins.mnemonic;
         const bool write=(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)!=0;
         const bool read=(v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && (op || !fixed_memory_assignment(ins,ops));
+        // An unresolved store after the last incoming lane dies
+        // cannot make a later stack read disappear. Count the address
+        // independently of the live byte mask cleared by aliasing.
+        if (fixed_tables && read && (pos==unknown || (pos!=none &&
+            (!v.size || v.size%8 || pos+int(v.size/8)>base_slot)))) possible_input_read=true;
         if (direct_first() && pos!=none && (pos==unknown || pos<s.relative[4] ||
             pos+int(v.size/8)>base_slot || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT))) reads.conflict=true;
         if (const auto bound=bounds()) {
@@ -2122,6 +2129,7 @@ struct EntryFlow {
 
     void follow(Entry s,std::int64_t target,unsigned depth) {
         other_transfer=other_vector=true;
+        if (fixed_tables) possible_input_read=true; // a tail shares the same argument area
         // A direct tail transfer has no pushed return address. Carry
         // surviving entry bytes, not the other function's prototype.
         if (!work || depth>=2 || s.relative[4] || s.escaped || target<=0 || target>UINT32_MAX ||
@@ -2142,8 +2150,11 @@ struct EntryFlow {
         child.echo_position=echo_position;
         if (!owner) child.links=links;
         child.link_limit=link_limit;
-        if (tables && plain && s.pristine && !s.frame_exposed && !s.scratch_live &&
-            std::ranges::count(s.relative,none)==std::ssize(s.relative)-1 &&
+        // The checked root owns no reusable tail facts. A local table
+        // at a direct tail may still use the same discovery allowance,
+        // carrying this exact incoming state through the whole child.
+        if (tables && plain && (fixed_tables || (s.pristine && !s.frame_exposed && !s.scratch_live &&
+            std::ranges::count(s.relative,none)==std::ssize(s.relative)-1)) &&
             abi_at(image,first).id==AbiId::Win64 && abi_at(image,pc).id==AbiId::Win64) {
             child.tables=tables;
             auto &tails=tables->tails;
@@ -2230,7 +2241,7 @@ struct EntryFlow {
         const auto it=switches.find(ip);
         if (it!=switches.end()) {
             const auto &table=it->second;
-            if (owner) {
+            if (owner || fixed_tables) {
                 if (table.possible() || table.roots_only || !table.other_local.empty()) return false;
             } else if (!prefix) {
                 const auto [row,inserted]=deferred.try_emplace(id,s);
@@ -2924,11 +2935,11 @@ struct EntryFlow {
         reads.complete=true;
         const auto solved=path ? specialize(start) :
             abi_inputs<Entry>(cfg,cfg.block_at(first),unsigned(cfg.blocks.size()),start,credit,
-                             *this,nullptr,{},nullptr,512);
+                             *this,nullptr,{},nullptr,fixed_tables ? 2048 : 512);
         // The first transfer pays for discovery, including cache hits.
         // A stopped prefix also owes every decoded but unvisited row.
         work-=std::min(work,unseen);
-        reads.complete&=solved && work && !reads.conflict && (!check || !unseen);
+        reads.complete&=solved && work && !reads.conflict && (!(check || fixed_tables) || !unseen);
         // stops() verified the call and its single padding byte.
         // Another entrance into that byte, or any other unseen row,
         // cannot supply a closed table in a tail target.
@@ -2957,8 +2968,9 @@ struct EntryFlow {
             }
         }
         if (late_index) {
-            reads.registers_only=reads.complete && !depth && !owner && !path && !reads.saved_home &&
-                !prefix && !reads.conflict && deferred.empty() && local->switches.empty();
+            reads.registers_only=reads.complete && !depth && !owner && !path && !prefix &&
+                !reads.conflict && deferred.empty() && ((local->switches.empty() && !reads.saved_home) ||
+                (fixed_tables && !possible_input_read && !reads.nonhome_escape));
             reads.complete=false;
         }
         check_tables();
@@ -3034,12 +3046,12 @@ WinEntryReads win64_unframed_return(const Image &image,U32 target,unsigned &work
 static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
                                    const FunctionCode *owner,WinCallPath *path,PrivateCopies *copies,
                                    EntryFlow *retry=nullptr,Byte classify=0,U32 leaf_end=0,
-                                   EntryCheck *check=nullptr) {
+                                   EntryCheck *check=nullptr,AbiBody::Ptr fixed={}) {
     if (!work) return {};
     bool plain=false;
     const auto end=leaf_end ? std::optional{leaf_end} : audit_end(image,target,plain);
     if (!end) return {};
-    auto steps=std::min(work,win64_read_limit);
+    auto steps=std::min(work,fixed ? 8*win64_read_limit : win64_read_limit);
     const auto allowance=steps;
     if (owner && (owner->ops.empty() || owner->ops.begin()->first!=target || owner->bound!=*end ||
         owner->windowed || owner->fragment || owner->overlap || owner->inferred ||
@@ -3047,6 +3059,10 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     EntryFlow::Tables tables;
     EntryFlow audit{image,target,*end,steps,owner};
     if (plain && !check && !path && !copies && !owner && !classify) audit.tables=&tables;
+    if (fixed) {
+        audit.fixed_tables=true;
+        audit.local=std::move(fixed);
+    }
     audit.path=path;
     audit.check=check;
     audit.private_copies=copies;
@@ -3110,7 +3126,7 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
             std::ranges::any_of(out.bytes,[](Byte mask){return mask!=0;})) return {};
         return out;
     }
-    if (check) return audit.reads;  // no unguarded retry of a guarded projection
+    if (check || audit.fixed_tables) return audit.reads; // no unguarded retry of a guarded projection
     if (retry) {
         // An unrelated open edge cannot erase a directly consumed
         // intact slot on a proven arm. Do not borrow completeness.
@@ -3150,6 +3166,20 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
         if (refined.complete && !refined.conflict) return refined;
     }
     return audit.reads;
+}
+
+WinEntryReads win64_table_reads(const Image &image,U32 target,unsigned &work,const WinPathInputs &bounds) {
+    bool plain=false;
+    const auto end=audit_end(image,target,plain);
+    if (!end || !plain || !work) return {};
+    FlowListing listing;
+    bool closed=close_input_tables(image,listing,target,*end,UINT32_MAX,0,work);
+    for (unsigned i=0;!closed && work && i<4;++i)
+        if (bounds.mask&(1u<<i))
+            closed=close_input_tables(image,listing,target,*end,EntryReads::win[i],U32(bounds.values[i]),work);
+    if (!closed || !work) return {};
+    return inspect_reads(image,target,work,nullptr,nullptr,nullptr,nullptr,0,0,nullptr,
+                         AbiBody::scoped(std::move(listing),{target,*end}));
 }
 
 // Only an actual ordinary exit can witness a register relay. A
