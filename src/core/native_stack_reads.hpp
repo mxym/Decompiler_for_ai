@@ -42,6 +42,9 @@ struct WinEntryReads {
     // arithmetic, comparison or address use before a call. Forwarding
     // and saving alone never establish an independent consumer.
     WinStackWidths local_stack{};
+    // Exact aligned integer loads before an untrusted write or call.
+    // A load alone is never evidence for the last position.
+    WinStackWidths initial{};
     // Physical reads include transports. This mask counts the
     // incoming GPR bytes that reach a real consumer as well.
     std::array<std::uint8_t,4> demanded{};
@@ -168,7 +171,7 @@ struct FunctionCode;
 std::uint8_t win64_residual_inputs(const Image &,std::uint32_t ip,const ZydisDecodedInstruction &,
                                    const ZydisDecodedOperand *,std::uint8_t pending);
 WinEntryReads win64_stack_reads(const Image &,std::uint32_t target,unsigned &work,
-                               const FunctionCode *owner=nullptr);
+                               const FunctionCode *owner=nullptr,std::uint8_t relay=0);
 WinEntryReads win64_unframed_return(const Image &,std::uint32_t target,unsigned &work);
 // Resolve only direct forwarding edges needed by a register-only
 // question. The original cache never contains transitive evidence.
@@ -177,7 +180,9 @@ bool win64_scalar_relay(const Image &,const WinEntryReads &,WinStackUse &,unsign
 // Only prove consumption of missing integer bytes. No inference
 // of count or stack width from the register transport itself.
 void win64_check_suffix(const Image &,std::uint32_t target,CallInputs &);
-enum class WinConsumer { Closed, FirstLoad };
+// Physical requires the matching one-bit relay request above. It
+// records positive reads only, never a closed downstream signature.
+enum class WinConsumer { Closed, FirstLoad, Physical };
 void win64_integer_consumers(const Image &,WinEntryReads &,unsigned required,unsigned &work,
                              WinConsumer mode=WinConsumer::Closed);
 bool win64_addressed_reads(const Image &,WinEntryReads &,const WinStackWidths &,unsigned &work,

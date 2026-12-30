@@ -107,7 +107,7 @@ struct WinReadLinks {
         bool private_first=true;
         // At least one intact register path, independently of the
         // all-predecessor masks below. Never use it for absence.
-        bool first_copy=false;
+        bool intact_copy=false;
         Integers integer{};
         std::array<std::uint8_t,4> whole{15,15,15,15},low{15,15,15,15};
         std::array<std::array<std::uint16_t,4>,4> vector{};
@@ -132,6 +132,8 @@ struct WinReadLinks {
     // Only whole XMM0 transfers, including an independent memory
     // load and a store to the current frame. No scalar use or tail.
     bool frame_vector=false;
+    // Nonzero only for the explicitly checked physical input.
+    std::uint8_t relay=0;
     std::vector<Edge> edges;
 };
 
@@ -167,21 +169,22 @@ struct Copies {
     // register move can transport the original full pointer, and
     // every predecessor must agree on the same ordinal.
     Byte full=0,low=0,saved_in=0;
+    // Track one complete path for the selected ordinal (normally RCX).
     // Captured refers to one intact, aligned dword/qword load. A
     // partial kill, conditional overwrite or disagreeing predecessor
     // cannot be combined with a surviving half from another path.
-    bool first_copy:1=false,captured:1=false;
+    bool intact_copy:1=false,captured:1=false;
     bool operator==(const Copies &) const = default;
     void join(const Copies &other) {
         captured&=other.captured && source==other.source;
         for (unsigned i=0;i<source.size();++i) source[i]|=other.source[i];
         full&=other.full;
-        first_copy|=other.first_copy;
+        intact_copy|=other.intact_copy;
         low&=other.low;
         if (!low || saved_in!=other.saved_in) saved_in=0;
     }
     void kill(unsigned mask) {
-        if (mask) {full=0;first_copy=false;}
+        if (mask) {full=0;intact_copy=false;}
         if (mask&15) low=saved_in=0;
         for (unsigned i=0;i<source.size();++i) if ((lane[i]&mask) && source[i]) {
             captured=false;
@@ -191,7 +194,7 @@ struct Copies {
     void load(unsigned slot,unsigned mask,bool original=false) {
         captured=original && slot<16 && (mask==15 || mask==255);
         full=low=saved_in=0;
-        first_copy=false;
+        intact_copy=false;
         for (unsigned i=0;i<source.size();++i)
             if (lane[i]&mask) source[i]=1u<<slot;
     }
@@ -862,6 +865,12 @@ std::string ordinary_call(const Image &image,U32 ip,const Ins &ins,const Operand
     return name;
 }
 
+struct EntryCheck {
+    enum class Kind { Relay, Helper, Leaf } kind;
+    unsigned mask;
+    void cross(const Image &,Entry &,U32 target,unsigned &work) const;
+};
+
 // The input domain is independent of instruction discovery. Each visit
 // consumes the ordinary and conditional transfers of one frozen block.
 struct EntryFlow {
@@ -879,6 +888,10 @@ struct EntryFlow {
     bool stopped=false;
     std::optional<FrameIndex> taken,fall;
     WinCallPath *path=nullptr;
+    EntryCheck *check=nullptr;
+    unsigned relay_position() const {
+        return check && check->kind==EntryCheck::Kind::Relay ? std::countr_zero(check->mask) : 0;
+    }
     PrivateCopies *private_copies=nullptr;
     std::shared_ptr<WinReadLinks> links;
     unsigned link_limit=1+work/16;
@@ -1109,7 +1122,7 @@ struct EntryFlow {
             }
         }
         it->possible|=pending;
-        it->first_copy|=win64_abi.call_frame(s.relative[4]) && s.copies[EntryReads::win[0]].first_copy;
+        it->intact_copy|=win64_abi.call_frame(s.relative[4]) && s.copies[EntryReads::win[relay_position()]].intact_copy;
         if (VectorOrigins::read(s.lanes.regs[0],15)) {
             it->next=(!it->next || it->next==next) ? next : UINT32_MAX;
             const auto first=s.relative[EntryReads::win[0]],sp=s.relative[4];
@@ -1268,7 +1281,7 @@ struct EntryFlow {
                 s.copies[id].kill(a.size>=32 ? 255u : EntryReads::bytes(a.reg.value,a.size));
             else {
                 s.copies[id].full=s.copies[id].low=s.copies[id].saved_in=0;
-                s.copies[id].first_copy=s.copies[id].captured=false;
+                s.copies[id].intact_copy=s.copies[id].captured=false;
             }
         }
         if (source>=0) s.copies[dest]=moved;
@@ -1492,7 +1505,7 @@ struct EntryFlow {
                     if (read && (v.actions&ZYDIS_OPERAND_ACTION_READ)) {
                         if (op==1 && copy>=0 && v.size>=32) {
                             auto moved=s.saved[i];
-                            moved.first_copy=false;
+                            moved.intact_copy=false;
                             moved.kill(255u^covered);
                             s.copies[copy]=moved;
                             if (copy==EntryReads::win[i] && !(mask&~s.home)) {
@@ -1538,8 +1551,10 @@ struct EntryFlow {
             if (v.actions&ZYDIS_OPERAND_ACTION_READ) reads.bytes[i]|=live;
             const auto dst=m==ZYDIS_MNEMONIC_MOV && op==1 && v.size>=32 && !(pos%8) &&
                 live==mask && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(ops[0].reg.value) : -1;
-            if (dst>=0) s.copies[dst].load(i,live,s.pristine && !s.escaped);
-            else {
+            if (dst>=0) {
+                s.copies[dst].load(i,live,s.pristine && !s.escaped);
+                if (s.pristine && !s.escaped && !s.frame_exposed) reads.initial[i]|=live;
+            } else {
                 const auto used=static_cast<Byte>(!op && !(pos%8) ? live&tested_bytes(ins,ops) : live);
                 reads.needed[i]|=used;
                 if (!(pos%8) && used==mask && (v.actions&ZYDIS_OPERAND_ACTION_READ) &&
@@ -1866,11 +1881,12 @@ struct EntryFlow {
         }
         const auto pc=static_cast<U32>(target);
         const auto last=audit_end(image,pc);
-        if (!last || (pc<end && *last>first)) {
+        if (!last || (pc<end && *last>first) || (check && abi_at(image,pc).id!=AbiId::Win64)) {
             reads.complete=false;
             return;
         }
         EntryFlow child{image,pc,*last,work};
+        child.check=check;
         child.return_entry=return_entry;
         child.echo_position=echo_position;
         if (!owner) child.links=links;
@@ -2412,6 +2428,7 @@ struct EntryFlow {
                 recurrence=s.lanes.kinds[echo_position]&~VectorOrigins::Arithmetic;
             if (!terminal && !trusted && (s.image_loads&1) && ins.length==5 && ins.raw.imm[0].is_relative)
                 s.return_call=next;
+            if (check && !terminal) check->cross(image,s,op.target,work);
             s.call(trusted,trusted && result==WinImportResult::Allocation,saved);
             if (recurrence) s.lanes.kinds[0]=recurrence;
             reads.escaped|=s.escaped;
@@ -2437,7 +2454,7 @@ struct EntryFlow {
             const auto id=cfg.owner[i];
             const auto &block=cfg.blocks[id];
             WinImportResult result{};
-            if (kind==ZYDIS_CATEGORY_UNCOND_BR && imported(s,ins,v,next,result)) {
+            if (!check && kind==ZYDIS_CATEGORY_UNCOND_BR && imported(s,ins,v,next,result)) {
                 reads.touches_xmm0=other_vector=true;
                 reads.independent_return|=s.before_self;
                 reads.prior_contents|=s.prior_contents;
@@ -2527,7 +2544,8 @@ struct EntryFlow {
             local=AbiBody::read(image,range,credit,unframed ? LocalBody::Leaf : LocalBody::Direct,
                                 unframed || depth || path ? 0u : 4u);
             unseen=unsigned(local->ops.size());
-            if (!local->graph || (unframed && (local->resume || local->malformed ||
+            if (!local->graph || (check && (!local->ordinary(image) || !local->graph->partition_valid)) ||
+                (unframed && (local->resume || local->malformed ||
                 local->truncated || !local->partial.empty() || local->apx || !local->call_entries.empty()))) {
                 work-=std::min(work,std::max(1u,unseen));
                 reads.conflict=true;
@@ -2544,7 +2562,7 @@ struct EntryFlow {
         // The first transfer pays for discovery, including cache hits.
         // A stopped prefix also owes every decoded but unvisited row.
         work-=std::min(work,unseen);
-        reads.complete&=solved && work && !reads.conflict;
+        reads.complete&=solved && work && !reads.conflict && (!check || !unseen);
         if (padded_import) {
             // A CRT assertion can return. Do not close the graph at
             // that call, even if all other paths returned normally.
@@ -2643,7 +2661,8 @@ WinEntryReads win64_unframed_return(const Image &image,U32 target,unsigned &work
 
 static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
                                    const FunctionCode *owner,WinCallPath *path,PrivateCopies *copies,
-                                   bool bounded_indices=false,Byte classify=0,U32 leaf_end=0) {
+                                   bool bounded_indices=false,Byte classify=0,U32 leaf_end=0,
+                                   EntryCheck *check=nullptr) {
     if (!work) return {};
     const auto end=leaf_end ? std::optional{leaf_end} : audit_end(image,target);
     if (!end) return {};
@@ -2654,6 +2673,7 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
         !owner->partial.empty() || owner->resume_rva || owner->switch_limited)) return {};
     EntryFlow audit{image,target,*end,steps,owner};
     audit.path=path;
+    audit.check=check;
     audit.private_copies=copies;
     audit.unframed=leaf_end!=0;
     if (classify) {
@@ -2672,7 +2692,7 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
         auto &copy=start.copies[EntryReads::win[i]];
         copy.load(16+i,255);
         copy.full=copy.low=static_cast<Byte>(1u<<i);
-        copy.first_copy=!i;
+        copy.intact_copy=i==audit.relay_position();
     }
     start.result_alias[1]=1;
     start.result_alias[2]=2;
@@ -2680,6 +2700,7 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     audit.walk(start);
     auto &out=audit.reads;
     if (audit.links) {
+        if (check && check->kind==EntryCheck::Kind::Relay) audit.links->relay=static_cast<Byte>(check->mask);
         audit.links->frame_vector=audit.vector_load && audit.frame_store && !audit.other_vector;
         out.links=std::move(audit.links);
     }
@@ -2705,6 +2726,7 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
         return out;
     }
     audit.local.reset();
+    if (check) return audit.reads;  // no unguarded retry of a guarded projection
     if (!bounded_indices && !classify && !owner && !path && !copies && out.indexed && !out.complete &&
         !out.conflict && steps && steps>=allowance-steps) {
         // Reuse only the remaining allowance. A cache hit pays for
@@ -2730,8 +2752,37 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     return audit.reads;
 }
 
-WinEntryReads win64_stack_reads(const Image &image,U32 target,unsigned &work,const FunctionCode *owner) {
-    return inspect_reads(image,target,work,owner,nullptr,nullptr);
+// Only an actual ordinary exit can witness a register relay. A
+// missing body, an overwrite (including a partial one) or a call
+// beyond the inspected leaf cannot justify keeping the carrier.
+void EntryCheck::cross(const Image &image,Entry &s,U32 target,unsigned &work) const {
+    unsigned carriers=mask;
+    if (kind==Kind::Relay) {
+        carriers=0;
+        for (auto m=win64_abi.preserved_gpr();m;m&=m-1) {
+            const auto id=std::countr_zero(m);
+            if (s.copies[id].intact_copy) carriers|=1u<<id;
+        }
+        if (!carriers) return;
+    } else if (!s.before_self) return;
+    if (kind!=Kind::Leaf && target!=UINT32_MAX && abi_at(image,target).id==AbiId::Win64) {
+        EntryCheck child{kind==Kind::Relay ? Kind::Helper : Kind::Leaf,carriers};
+        const auto cap=std::min(work,kind==Kind::Relay ? win64_relay_limit : win64_helper_limit);
+        auto left=cap;
+        const auto r=inspect_reads(image,target,left,nullptr,nullptr,nullptr,false,0,0,&child);
+        work-=cap-left;
+        if (r.complete && r.normal && r.independent_return && !r.self_call &&
+            !r.conflict && !(r.written_gpr&carriers)) return;
+    }
+    if (kind==Kind::Relay) {
+        for (auto m=carriers;m;m&=m-1) s.copies[std::countr_zero(m)]={};
+    } else s.before_self=false;
+}
+
+WinEntryReads win64_stack_reads(const Image &image,U32 target,unsigned &work,const FunctionCode *owner,Byte relay) {
+    if (relay && (!std::has_single_bit(relay) || relay>8 || owner)) return {};
+    EntryCheck check{EntryCheck::Kind::Relay,relay};
+    return inspect_reads(image,target,work,owner,nullptr,nullptr,false,0,0,relay ? &check : nullptr);
 }
 
 Byte win64_residual_inputs(const Image &image,U32 ip,const Ins &ins,const Operand *ops,Byte pending) {
@@ -2812,6 +2863,7 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
     if (starts.empty() || !out.links || work<win64_relay_limit) return;
     unsigned slots=4;
     const bool pointer=mode==WinConsumer::FirstLoad;
+    const bool physical=mode==WinConsumer::Physical;
     Byte need=checked;
     if (!checked) {
         while (slots && !out.gpr[slots-1] && !out.demanded[slots-1] && !out.xmm[slots-1]) --slots;
@@ -2847,8 +2899,13 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 for (unsigned j=0;j<4;++j) if (row.facts.checked[j]==255)
                     for (auto &input:route.bytes) input[j]=0;
             }
-            if (pointer) {
-                if (!edge.first_copy || route.bytes[0][0]!=255) continue;
+            if (physical) {
+                const auto j=std::countr_zero(need);
+                if (!edge.intact_copy || edge.integer[j][j]!=255) continue;
+                route.bytes={};
+                route.bytes[j][j]=edge.integer[j][j];
+            } else if (pointer) {
+                if (!edge.intact_copy || route.bytes[0][0]!=255) continue;
                 route.bytes={};
                 route.bytes[0][0]=edge.integer[0][0];
             }
@@ -2859,7 +2916,8 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 const auto limit=checked && budget.remaining>win64_read_limit+reserve ?
                     win64_read_limit : win64_relay_limit;
                 auto left=limit;
-                const auto child=cached_stack_reads(image,edge.target,left);
+                const auto child=physical ? win64_stack_reads(image,edge.target,left,nullptr,need) :
+                    cached_stack_reads(image,edge.target,left);
                 budget.spend(limit-left);
                 if (child.conflict || child.self_call || child.returned_storage) continue;
                 node.closed=child.normal && !child.escaped &&
@@ -2874,14 +2932,15 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                     if (child.first_load && child.demanded[0]==255) node.facts.read[0]=child.demanded[0];
                     else if (!node.closed) continue;
                 } else {
-                    if (checked && !node.closed) continue;
+                    if (physical ? !child.complete || !child.normal || child.indexed :
+                        checked && !node.closed) continue;
                     node.facts.read=child.demanded;
                     for (unsigned i=0;i<4;++i) node.facts.restored[i][i]=child.restored[i];
                 }
                 ++reserve;
                 node.valid=true;
                 if (node.closed) node.facts.checked=node.facts.read;
-                if (child.links && (child.through&15) && (!pointer || (node.closed && !node.facts.read[0]))) {
+                if (!physical && child.links && (child.through&15) && (!pointer || (node.closed && !node.facts.read[0]))) {
                     node.links=child.links;
                     expand.push_back(&node);
                 }
@@ -2962,7 +3021,9 @@ bool win64_addressed_reads(const Image &image,WinEntryReads &out,const WinStackW
 
 void win64_integer_consumers(const Image &image,WinEntryReads &out,unsigned required,unsigned &work,WinConsumer mode) {
     if (mode==WinConsumer::FirstLoad && required!=1) return;
-    if (!out.links || !out.complete || !out.normal || out.self_call || out.escaped ||
+    const bool physical=mode==WinConsumer::Physical;
+    if (!out.links || out.links->relay!=(physical ? required : 0u) || !out.complete || !out.normal ||
+        out.self_call || (out.escaped && (!physical || out.initial!=out.bytes)) ||
         out.conflict || out.returned_storage || out.indexed) return;
     Byte pending=0;
     Origins original{};
@@ -2972,8 +3033,8 @@ void win64_integer_consumers(const Image &image,WinEntryReads &out,unsigned requ
         pending|=static_cast<Byte>(bit);
         original[i][i]=255;
     }
-    if (!pending) return;
-    const DemandStart start{out.links,original,true};
+    if (!pending || (physical && !std::has_single_bit(pending))) return;
+    const DemandStart start{out.links,original,!physical};
     consumed_bytes(image,out,{&start,1},work,pending,mode);
 }
 

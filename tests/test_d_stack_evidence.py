@@ -16,6 +16,56 @@ SAVE = B("4c896c2428")
 ARMS = SAVE+B("4531ed"), SAVE+B("41bd01000000")
 
 
+def relay_inputs(exe, path):
+    # The fifth slot is read before a local address escapes. The
+    # second register survives in a nonvolatile temporary until a
+    # second call reads only part of it. Both owners submit fresh
+    # stack groups but the first (PE entry) cannot witness a peer.
+    reads = B("8b442460 0301 4401c0 410301")
+    consumer = B("f7c200ffffff 0f95c0 c3")
+    group = "[in rcx,rdx,r8d,r9,mem32[rsp+32]=7]"
+
+    def case(aux=B("31c0 c3"), *, inner=None, tail=False, use=consumer,
+             load=reads, save=B("4989d6"), relay=B("4c89f2"), peer=FIFTH):
+        body = B("4156 4883ec30")+save+load+B("488d542420")
+        end = B("4883c430 415e c3")
+        child = 0x1000+((len(body)+10+len(relay)+len(end)+15) & -16)
+        code = []
+        if inner is not None:
+            addr = child+16
+            aux = direct(0xe9, child, addr) if tail else (
+                B("4883ec28")+direct(0xe8, child+4, addr)+B("4883c428 c3"))
+            code.append(inner)
+        code.insert(0, aux)
+        dest = child+sum((len(p)+15) & -16 for p in code)
+        body += direct(0xe8, 0x1000+len(body), child)+relay
+        body += direct(0xe8, 0x1000+len(body), dest)+end
+        # Read after the short helper scan. A complete positive
+        # witness must not depend on a short prefix heuristic.
+        code.append(B("90")*640+use)
+        setups = [FIFTH, peer, FIFTH] if peer is not None else [FIFTH, FIFTH]
+        row = view(exe, path, body, setups, children=code, target_unwind="01060200 0652 02e0")[-1]
+        assert "sub_1000(" not in row, row
+        return row
+
+    ok, clobber = B("31c0 c3"), B("4531f6 c3")
+    for row in (case(), case(peer=B("c744242008000000")), case(aux=B("31d2 c3")),
+                case(inner=ok), case(inner=ok, tail=True)):
+        assert group in row, row
+
+    # Do not infer a whole copy from a narrow move, an overwritten
+    # byte, a dead copy or an unverified helper. Even a push/pop
+    # needs independent evidence that its saved slot stayed intact.
+    for row in (case(aux=clobber), case(aux=B("664531f6 c3")), case(aux=B("85c9 7403")+clobber),
+                case(aux=B("4156 4531f6 415e c3")), case(aux=B("ffe0")),
+                case(inner=clobber), case(inner=clobber, tail=True),
+                case(inner=B("4883ec28 ffd0 4883c428 c3")), case(save=B("4189d6")),
+                case(relay=B("4c89f2 b201")), case(use=B("4989d1 31c0 c3")),
+                case(load=B("8801")+reads), case(load=B("4889442460")+reads),
+                case(peer=FIFTH+SIXTH), case(peer=B("48c744242007000000")), case(peer=None)):
+        assert "[in " not in row and "mem32[rsp+32]=7" in row, row
+
+
 def extended_inputs(exe, path):
     # Forward the full integer bank, copy a stack prefix unchanged,
     # then append an immediate or a field read. A possible receiver
@@ -110,6 +160,9 @@ def physical_prefix(exe, path):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
-        physical_prefix(Path(sys.argv[1]).resolve(), Path(temp) / "stack-evidence.dll")
-        extended_inputs(Path(sys.argv[1]).resolve(), Path(temp) / "extended-inputs.dll")
+        path = Path(temp) / "stack-evidence.dll"
+        exe = Path(sys.argv[1]).resolve()
+        physical_prefix(exe, path)
+        extended_inputs(exe, path)
+        relay_inputs(exe, path)
     print("[PASS] Win64 stack evidence")

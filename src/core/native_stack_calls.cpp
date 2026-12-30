@@ -1787,15 +1787,15 @@ struct Submission : State {
         return dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.mem.base==ZYDIS_REGISTER_RSP &&
                frame_slot(dst,ins.address_width) && (prologue || dst.mem.disp.value>=first);
     }
-    unsigned forwarded_prefix(const WinStackWidths &widths,unsigned n) const {
+    std::optional<unsigned> forwarded_prefix(const WinStackWidths &widths,unsigned n) const {
         if (!moves || !n || n>slots || !closed || skew || room<first+8*n || reset || assigned ||
-            original()!=15 || duplicates || frame_unknown || escaped || unbounded_store || unplaced(n)) return 0;
+            original()!=15 || duplicates || frame_unknown || escaped || unbounded_store || unplaced(n)) return {};
         unsigned copied=0;
         for (unsigned i=0;i<n;++i) {
             const auto &arg=argument(i);
-            if (!arg.exact(widths[i])) return 0;
+            if (!arg.exact(widths[i])) return {};
             if (arg.same_input && copied==i) ++copied;
-            else if (arg.forwarded || arg.same_input) return 0;
+            else if (arg.forwarded || arg.same_input) return {};
         }
         return copied;
     }
@@ -2979,10 +2979,16 @@ RegisterPeer confirm_register_peer(const Image &image,const FunctionCFG &cfg,U32
 
 bool confirm_forwarded_peer(const Image &image,const FunctionCFG &cfg,U32 pc,const WinCallTrial &trial,
                             unsigned count,std::shared_ptr<const StackCallCache> &cache) {
-    if (trial.required || trial.vectors || std::ranges::find(trial.bits,0)!=trial.bits.end()) return false;
+    const bool relay=trial.consumed_bank && trial.projected && trial.required==15 && std::has_single_bit(trial.relayed);
+    if ((trial.required && !relay) || trial.vectors || std::ranges::find(trial.bits,0)!=trial.bits.end()) return false;
+    if (relay && (cfg.instructions.empty() || abi_at(image,cfg.instructions.front().ip).id!=AbiId::Win64 ||
+        (image.has_entry() && image.pe.entry_rva==cfg.instructions.front().ip))) return false;
     project_peer(image,cfg,false,cache,trial.consumed_bank);
     const auto it=cache->submissions.find(pc);
-    return count && it!=cache->submissions.end() && it->second.forwarded_prefix(trial.stack,count)==count;
+    if (it==cache->submissions.end()) return false;
+    const auto &s=it->second;
+    const auto copied=s.forwarded_prefix(trial.stack,count);
+    return relay ? copied==0 && !s.unknown_submission && !s.argument(count).possible : copied==count;
 }
 
 bool confirm_stack_peer(const Image &image,const FunctionCFG &cfg,U32 pc,
@@ -3074,13 +3080,14 @@ struct WinStackCalls::Index {
         stack_peers+=stack;
     }
     std::optional<WinEntryReads> inputs(const Image &image,U32 target,bool extra,
-                                        const FunctionCode *owner=nullptr) {
+                                        const FunctionCode *owner=nullptr,Byte relay=0) {
         auto &left=extra ? extra_work : work;
         if (!left || (extra && left<=win64_read_limit)) return {};
         --left;
         // Never cache a graph-assisted conclusion as an answer to a
         // different caller. A self edge is private to this index.
-        return owner ? win64_stack_reads(image,target,left,owner) : cached_stack_reads(image,target,left);
+        return owner || relay ? win64_stack_reads(image,target,left,owner,relay) :
+            cached_stack_reads(image,target,left);
     }
 
     Index(const Image &image,const FunctionCode &code,const CallWindow *window,U32 entry) {
@@ -3934,45 +3941,57 @@ struct WinStackCalls::Index {
         const auto &trial=layout.trial;
         auto &use=binding.use;
         if (!trial || !trial.stack[0] || trial.holes || trial.recursive || trial.forwardable ||
-            trial.typed_setup || layout.encoded || layout.required || layout.entry_reads || !use.open ||
+            trial.typed_setup || layout.encoded || layout.required || layout.entry_reads ||
             (image.has_entry() && image.pe.entry_rva==entry)) return false;
         const bool direct=trial.site_only && !trial.peers && !trial.required && !trial.relayed;
-        const bool relay=!trial.site_only && trial.peers && trial.required==1 && trial.relayed==1;
+        const bool relay=!trial.site_only && trial.required==trial.relayed && std::has_single_bit(trial.relayed);
         const bool prefix=!trial.site_only && trial.peers && trial.required==15 && !trial.relayed;
         unsigned copied=0;
         if (prefix) {
-            if (use.recheck || image.go_code(entry) || image.vectorcall_entry(entry) ||
+            if (!use.open || use.recheck || image.go_code(entry) || image.vectorcall_entry(entry) ||
                 !binding.integer_group(s,Binding::IntegerGroup::Prefix)) return false;
         } else {
             if ((!direct && !relay) || layout.stack_use || layout.count!=4 || use.vectors || use.floating ||
                 s.argument(use.count).possible || s.unknown_submission ||
                 (image.has_entry() && image.pe.entry_rva==target) ||
                 abi_at(image,entry).id!=AbiId::Win64 || abi_at(image,target).id!=AbiId::Win64) return false;
-            copied=s.forwarded_prefix(use.stack,use.count);
-            if (!copied || (relay && copied!=use.count)) return false;
+            const auto n=s.forwarded_prefix(use.stack,use.count);
+            if (!n || (!*n && !relay)) return false;
+            copied=*n;
+            if (copied && (!use.open || (relay && (!trial.peers || copied!=use.count || trial.required!=1))))
+                return false;
             for (unsigned i=0;i<use.count;++i) if (use.stack[i]!=32 && use.stack[i]!=64) return false;
             if (copied==use.count)
                 for (auto bits:use.bits) if (bits!=32 && bits!=64) return false;
         }
+        const bool appended=relay && !copied;
         const bool extended=!prefix && copied<use.count;
         const auto piece=image.runtime_piece(target);
         if (!piece || piece->handler_flags || (!prefix && (!piece->win64_unwind || piece->entry!=target ||
             piece->begin!=target || piece->entry_end!=piece->end))) return false;
-        const auto clean=[](const WinEntryReads &v) {
+        const auto clean=[](const WinEntryReads &v,bool early=false) {
             return v.normal && v.independent_return && !v.self_call && !v.indexed && !v.conflict &&
-                !v.escaped && !v.returned_storage && !v.floating && !v.typed && !v.scalar_slots;
+                (!v.escaped || early) && !v.returned_storage && !v.floating && !v.typed && !v.scalar_slots;
         };
-        auto to=inputs(image,target,true);
-        if (!to || !clean(*to) || to->untraced) return false;
+        auto to=inputs(image,target,true,nullptr,appended ? trial.relayed : 0);
+        if (!to || !clean(*to,appended) || (appended ? to->untraced&trial.relayed : to->untraced)) return false;
         if (prefix) {
             if (!to->scalar_result || to->modified) return false;
         } else if (!to->complete || (to->saved_home && (!relay || (to->saved_home&1)))) return false;
-        if (relay) {
+        unsigned required=15;
+        if (appended) {
+            if (to->initial!=to->bytes || to->bytes!=to->needed || to->modified || to->saved_home) return false;
+            const auto i=std::countr_zero(trial.relayed);
+            if (i>=4 || use.bits[i]!=64 || to->gpr[i]!=255 || to->demanded[i]) return false;
+            win64_integer_consumers(image,*to,trial.relayed,forward_work,WinConsumer::Physical);
+            if (!to->demanded[i] || (to->demanded[i]&~to->gpr[i])) return false;
+            required^=trial.relayed;
+        } else if (relay) {
             if (use.bits[0]!=64 || to->gpr[0]!=255 || to->demanded[0] || to->modified ||
                 !(to->through&1) || !to->scalar_result) return false;
             win64_integer_consumers(image,*to,1,forward_work,WinConsumer::FirstLoad);
         }
-        if (!to->observed_positions(use,15,!extended) ||
+        if (!to->observed_positions(use,required,!extended) ||
             (!prefix && !extended && to->gpr!=to->demanded)) return false;
         auto proof=binding.evidence(layout,s);
         proof.projected=true;
@@ -3987,13 +4006,15 @@ struct WinStackCalls::Index {
                 !(extended ? from->first_load : to->first_load))) return false;
             if (extended) {
                 // Do not upgrade the newly appended physical stores
-                // to an arity. Require two other owners to agree.
+                // to an arity. A copied prefix cannot count as a
+                // second independent group of new stack writes.
                 for (unsigned i=0;i<to->bytes.size();++i) {
                     if (from->bytes[i]!=(i<copied ? to->bytes[i] : 0)) return false;
                     if (i<use.count && (!WinEntryReads::physical_width(to->needed[i]) ||
                         (to->needed[i]&~to->bytes[i]))) return false;
                 }
-                proof.excluded_owner=entry;
+                if (appended) proof.relayed=trial.relayed;
+                else proof.excluded_owner=entry;
                 use.relayed=15;
                 use.physical=true;
             } else {
