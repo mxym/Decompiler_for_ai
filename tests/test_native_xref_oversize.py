@@ -92,11 +92,12 @@ def main():
                 for ordinal in (0, 1, 63, count // 2, count - 1, 0):
                     source = 0x1000 + ordinal * 7 + (args.mixed_widths and ordinal % 64 == 63)
                     start = perf_counter()
-                    proc.stdin.write(f"{0x60001000 + 7 * scattered_ordinal(ordinal, banks):x}\n".encode("ascii"))
+                    proc.stdin.write(f"{0x60001000 + 7 * scattered_ordinal(ordinal, banks):#x}\n".encode("ascii"))
                     proc.stdin.flush()
                     row = json.loads(proc.stdout.readline())
                     elapsed.append((perf_counter() - start) * 1000)
-                    assert row["lines"] == [{"rva": source, "text": "address"}], row
+                    assert row["schema_version"] == "2.0" and row["next"] is None, row
+                    assert row["lines"] == [{"at": hex(source), "text": "address"}], row
                     assert f"{count} refs;" in row["scope"] and not row["limited"], row
                 proc.stdin.close()
                 assert proc.wait(timeout=30) == 0
@@ -115,11 +116,12 @@ def main():
             env = dict(os.environ, DFA_CACHE=str(cache))
             if os.name == "nt":
                 env.update(TMP=str(root / "missing-temp"), TEMP=str(root / "missing-temp"))
-            again = subprocess.run([args.binary.resolve(), sample, f"--xref={target:x}", "--native-limit=1", "--json=v1"],
+            again = subprocess.run([args.binary.resolve(), sample, f"--xref={target:#x}", "--native-limit=1", "--json"],
                                    env=env, capture_output=True, check=True)
             result = json.loads(again.stdout)
             source = 0x1000 + 7 * ordinal + (args.mixed_widths and ordinal % 64 == 63)
-            assert result["lines"] == [{"rva": source, "text": "address"}] and result["scope"] == row["scope"]
+            assert result["schema_version"] == "2.0" and result["next"] is None, result
+            assert result["lines"] == [{"at": hex(source), "text": "address"}] and result["scope"] == row["scope"]
             assert index.stat().st_mtime_ns == stamp
         print(json.dumps({"references": count, "first_ms": round(elapsed[0], 3),
                           "reuse_median_ms": round(statistics.median(elapsed[1:]), 3),
