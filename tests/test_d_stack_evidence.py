@@ -5,7 +5,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from test_native_call_inputs import append_unwind, direct
+from test_native_call_inputs import add_crt_import, append_unwind, direct
 from test_native_query import program
 from test_native_callsite import run, text
 from test_native_stack_calls import B, FIFTH, LEAF, REGS, SIXTH, fork, view
@@ -16,6 +16,46 @@ FRAME = (B("4155 57 4883ec48"), "01070300 0782 0370 02d0 0000", B("4883c448 5f 4
 GROUP = FIFTH + REGS
 SAVE = B("4c896c2428")
 ARMS = SAVE+B("4531ed"), SAVE+B("41bd01000000")
+
+
+def joined_error(exe, path):
+    # Taking the address of input five also asks for a frame audit. At the
+    # join its normal predecessor must have written every reloaded byte.
+    def case(module="ucrtbase.dll", symbol="abort", store=B("89442430"), branch=B("74"),
+             bypass=b"", unwind="01040100 04420000"):
+        head = B("4883ec28 8b442450 0301 03c2 4401c0 4401c8 488d542450 8b12 85d2")+bypass
+        head += branch+bytes([len(store)+2])+store+B("eb05")
+        tail = B("8b442430 4883c428 c3")
+        thunk = 0x1000+((len(head)+5+len(tail)+15) & -16)
+        target = head+direct(0xe8, 0x1000+len(head), thunk)+tail
+        jump = B("ff25")+struct.pack("<i", 0x2160-thunk-6)
+        parts = [target, jump]
+        cmds = []
+        for setup in (GROUP, GROUP+B("90")):
+            start = 0x1000+sum((len(p)+15) & -16 for p in parts)
+            pc = start+4+len(setup)
+            parts.append(B("4883ec48")+setup+direct(0xe8, pc, 0x1000)+B("4883c448 c3"))
+            cmds += [f"explain call:rva:{pc:x} 1", f"explain {start:x} 128"]
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98+16, entries[2])
+        append_unwind(data, [unwind, "01000000"]+["01040100 04820000"]*2)
+        add_crt_import(data, module, symbol)
+        path.write_bytes(data)
+        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session-compact")]
+        assert rows[:4] == rows[4:][::-1], rows
+        return rows[:4]
+
+    for rows in (case(), case(branch=B("75")), case(store=B("90 89442430"))):
+        for row in rows:
+            assert "sub_1000(" in row and "mem32[rsp+32]=7" in row, row
+
+    # An unresolved import, an exception boundary or a live bypass of
+    # the home store must leave the call open, even with identical peers.
+    for rows in (case(symbol="strlen"), case(module="other.dll"), case(symbol="_assert"),
+                 case(store=B("89442434")), case(store=B("6689442430")), case(bypass=B("780d")),
+                 case(unwind="09040100 04420000 60100000")):
+        for row in rows:
+            assert "sub_1000(" not in row, row
 
 
 def sparse_stack(exe, path):
@@ -269,4 +309,5 @@ if __name__ == "__main__":
         relay_inputs(exe, path)
         first_transfers(exe, path)
         sparse_stack(exe, path)
+        joined_error(exe, path)
     print("[PASS] Win64 stack evidence")

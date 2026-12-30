@@ -2222,15 +2222,22 @@ struct EntryFlow {
         reads.self_scalar=static_cast<Byte>(width);
     }
 
-    // A verified unwind boundary plus the shared no-return proof can
-    // close an error continuation. Padding alone proves nothing. Never
-    // discard a handler, a short work window or an in-frame return.
-    bool stops(const Entry &s,U32 ip,const Ins &ins,U32 next) {
+    // In a table-enabled body discovery leaves calls open. At a normal
+    // join only cut this call's edge, never the other incoming states.
+    // Neither a join nor trailing padding proves that a call cannot return.
+    bool stops(const Entry &s,unsigned i,const Ins &ins,U32 next) {
         constexpr unsigned cost=16;
-        if (path || owner || work<cost || end-next>1 || s.relative[4]>-base_slot ||
+        if (path || owner || work<cost || next>end || s.relative[4]>-base_slot ||
             s.relative[4]==unknown || s.relative[4]==none || (s.relative[4]+8)%16 ||
             ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64) return false;
-        if (next<end) {
+        if (end-next>1) {
+            const auto &cfg=graph();
+            if (level || !ins.raw.imm[0].is_relative || !cfg.partition_valid) return false;
+            const auto &block=cfg.blocks[cfg.owner[i]];
+            if (i!=block.last || block.fall==FunctionCFG::absent ||
+                cfg.instructions[cfg.blocks[block.fall].first].ip!=next ||
+                cfg.external(block.fall) || cfg.predecessors(block.fall).size()<2) return false;
+        } else if (next<end) {
             const auto pad=image.at(next,true);
             if (pad.empty() || (pad[0]!=0x90 && pad[0]!=0xcc)) return false;
         }
@@ -2243,7 +2250,7 @@ struct EntryFlow {
             direct=static_cast<U32>(address);
         }
         work-=cost;
-        return NoReturnCalls(image).stops(ip,direct);
+        return NoReturnCalls(image).stops(graph().instructions[i].ip,direct);
     }
 
     bool missing(U32 ip) {
@@ -2425,7 +2432,7 @@ struct EntryFlow {
                 for (auto id:EntryReads::win) s.copies[id].consume(reads,255,false);
             }
             consume(s,ins,v);
-            const bool terminal=stops(s,ip,ins,next);
+            const bool terminal=stops(s,i,ins,next);
             reads.buffer_exclusions=3;
             const auto saved=preserve_inputs(s,ip,ins,!terminal && !trusted,trusted);
             // A tail helper can call back into the root.
