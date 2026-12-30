@@ -303,11 +303,18 @@ WinRegisterUse WinEntryReads::register_inputs(const Image &image,std::uint32_t t
         }
     }
     if (use.terminal) {
-        // No ordinary return can corroborate a tentative prefix or
-        // disambiguate a result pointer. Demand the entire GPR bank,
-        // positive machine consumers, and independent caller evidence.
-        if (!observed || use.count!=4 || use.vectors || use.demanded!=all ||
+        // An exit is not evidence of an argument count. A short bank
+        // needs an independent, exact register layout, consumers at
+        // those widths and no live suffix at a downstream call.
+        if (!observed || !use.count || use.vectors || use.demanded!=all ||
             in.entry_reads || in.stack_use.check_return || r.indexed) return {};
+        if (use.count<4) {
+            if (!known || in.trial || in.count!=use.count || forwarded || r.untraced ||
+                r.modified || r.returned_storage || r.self_call || use.receiver) return {};
+            for (unsigned i=0;i<use.count;++i)
+                if (use.bits[i]<32 || use.bits[i]!=WinEntryReads::physical_width(r.demanded[i]) ||
+                    use.bits[i]!=in.bits[i]) return {};
+        }
         use.required=static_cast<Byte>(all);
     }
     // Independently complete physical coverage of all four GPRs.
@@ -538,7 +545,11 @@ bool WinRegisterUse::match(const WinRegisterSetup &s,bool &check_peers,unsigned 
         // a complete audit when no reset dominates, or when its
         // width or operation cannot exclude a frame clobber. Use no
         // stack fact. Require independent matching owners below.
-        if (s.unknown) {
+        if (terminal && count<4) {
+            if (!s.reset || s.unset_arm || s.partial_stack || s.common!=mask ||
+                s.recent!=mask || s.continuous!=mask) return false;
+            if ((s.unknown || s.frame_unknown) && (s.literals&mask)!=mask) return false;
+        } else if (s.unknown) {
             if ((!terminal && !relayed) || possible!=15 || s.common!=possible ||
                 s.recent!=possible || s.continuous!=possible) return false;
             if (s.frame_unknown || !s.reset) {

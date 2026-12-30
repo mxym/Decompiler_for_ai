@@ -9,6 +9,8 @@
 #include "native_micro_ir.hpp"
 #include "native_abi_summary.hpp"
 #include "native_call_inputs.hpp"
+#include "native_register_calls.hpp"
+#include "native_stack_reads.hpp"
 #include "native_use.hpp"
 #include "native_function_cfg.hpp"
 #include "native_call_predecessors.hpp"
@@ -246,6 +248,73 @@ void abi_summary_costs() {
     cache.store(a,17,6,{});
     hit=cache.find(a,17,work);
     require(hit && !work && !hit->corroborate && !hit->stack[15],"stale entry after replacement");
+}
+
+// A terminal call has no result that could corroborate a tentative
+// signature. Vary the evidence on each side of the call independently.
+void terminal_arguments() {
+    std::array<std::uint8_t,64> bytes{};
+    bytes[0]=0xcc;
+    bytes[17]=bytes[21]=bytes[25]=0x10; // one RUNTIME_FUNCTION
+    bytes[20]=1;
+    bytes[24]=32;
+    bytes[32]=1; // UNWIND_INFO v1
+    Image image{std::span<const std::uint8_t>(bytes)};
+    auto &pe=image.pe;
+    pe.pe64=true; pe.machine=0x8664; pe.subsystem=3; pe.image_size=0x2000;
+    pe.sections.push_back({".text",0x1000,64,0,64,0x60000020});
+    pe.exception.rva=0x1010;
+    pe.exception.size=12;
+    for (unsigned n=1;n<4;++n) {
+        const auto mask=static_cast<std::uint8_t>((1u<<n)-1);
+        WinEntryReads reads{};
+        reads.complete=reads.terminated=true;
+        reads.through=mask;
+        CallInputs inputs{};
+        inputs.resolved=inputs.corroborate=true;
+        inputs.count=n;
+        WinRegisterSetup site{};
+        site.reset=true;
+        site.assigned=site.recent=site.continuous=site.common=site.gpr=mask;
+        for (unsigned i=0;i<n;++i) {
+            reads.gpr[i]=reads.demanded[i]=i==1 ? 255 : 15;
+            inputs.bits[i]=site.written[i]=site.fresh[i]=site.bits[i]=i==1 ? 64 : 32;
+        }
+        const auto proof=reads.register_inputs(image,0x1000,inputs);
+        const auto admitted=[&](const WinRegisterSetup &s) {
+            bool peers=false;
+            return proof.match(s,peers) && peers;
+        };
+        require(proof.valid && proof.count==n && proof.terminal && proof.required==mask &&
+                proof.peers && admitted(site),"short terminal needs peer");
+        auto other=site;
+        other.unknown=other.frame_unknown=true;
+        require(!admitted(other),"unresolved nonliteral terminal input");
+        other.literals=mask;
+        require(admitted(other),"fresh constants independent of memory");
+        other.partial_stack=true;
+        require(!admitted(other),"partial stack preparation");
+        other=site;
+        other.gpr|=1u<<n;
+        require(!admitted(other),"extra prepared input");
+        other=site;
+        other.continuous&=~1u;
+        require(!admitted(other),"missing setter on one branch");
+        other=site;
+        other.fresh[0]=16;
+        require(!admitted(other),"narrow preparation");
+        auto open=reads;
+        open.through|=1u<<n;
+        require(!open.register_inputs(image,0x1000,inputs).valid,"live forwarded suffix");
+        open=reads;
+        open.demanded[0]=3;
+        require(!open.register_inputs(image,0x1000,inputs).valid,"short read cannot prove dword");
+        open=reads;
+        open.untraced=1;
+        require(!open.register_inputs(image,0x1000,inputs).valid,"unverified transfer");
+        inputs.resolved=false;
+        require(!reads.register_inputs(image,0x1000,inputs).valid,"terminal count cannot be guessed");
+    }
 }
 
 void consumers() {
@@ -736,6 +805,7 @@ int main() {
         micro_leases();
         abi_summary_costs<false>();
         abi_summary_costs<true>();
+        terminal_arguments();
         consumers();
         graphs();
     } catch (const std::exception &e) {
