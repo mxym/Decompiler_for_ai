@@ -723,6 +723,28 @@ def sparse_stack(exe, path):
         assert full.count("mem64[rsp+32]") == 1 and "sub_1000(" not in full, full
 
 
+def updated_inputs(exe, path):
+    # The slow arm exceeds the ordinary input budget. Independent
+    # callers agree on a three-register bank, never on the local value.
+    target = B("488b01 4801d0 4c01c0 85c0 7501 c3 4531c9 660fefc0 660fefc9 660fefd2 660fefdb")
+    target += B("740190")*530 + B("31c0 c3")
+    peer = B("4889d9 4889f2 41b823000000")
+
+    def supplied(update, expected):
+        setup = B("ffd6 488d540318 " + update + " 4889d9")
+        for page in submissions(exe, path, target, peer, peer, setup):
+            assert ("sub_1000(" in page) == expected, (update, page)
+
+    setter = "41b84a000000 "
+    for update in ("4929c0", "4901c0", "4d89c0", "4589c0", "4d8d00", "458d00", "674d8d00"):
+        supplied(setter + update, True)
+        supplied(update, False)
+    for prefix in ("6641b80200", setter + "450f45c1", setter + "664189c0", "85ff7406 " + setter):
+        supplied(prefix + " 4929c0", False)
+    for extra in ("41b901000000", "c744242001000000"):
+        supplied(setter + "4929c0 " + extra, False)
+
+
 def dispatch_inputs(exe, path):
     from test_d_abi import table_call
 
@@ -750,6 +772,7 @@ def dispatch_inputs(exe, path):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        updated_inputs(sys.argv[1], Path(tmp) / "updated-inputs.dll")
         dispatch_inputs(sys.argv[1], Path(tmp) / "dispatch-inputs.dll")
         carried_uses(sys.argv[1], Path(tmp) / "uses.dll")
         repeated_scalars(sys.argv[1], Path(tmp) / "repeated.dll")

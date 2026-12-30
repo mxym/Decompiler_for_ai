@@ -20,6 +20,18 @@ struct Win64Setup {
         const auto id=gpr_number(ops[0].reg.value);
         return id==4 ? -1 : id;
     }
+    // Physical bits kept by an in-place copy. A 32-bit address
+    // calculation clears the upper half even with a 64-bit destination.
+    static unsigned self_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+        if (ins.operand_count_visible!=2 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return 0;
+        const auto &to=ops[0],&from=ops[1];
+        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV)
+            return from.type==ZYDIS_OPERAND_TYPE_REGISTER && from.reg.value==to.reg.value ? to.size : 0;
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA || from.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+            from.mem.index!=ZYDIS_REGISTER_NONE || from.mem.disp.value ||
+            gpr_number(from.mem.base)!=gpr_number(to.reg.value)) return 0;
+        return std::min<unsigned>(to.size,ins.address_width);
+    }
     bool integer_move() const {
         if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count_visible!=2) return false;
         const auto &to=ops[0],&from=ops[1];

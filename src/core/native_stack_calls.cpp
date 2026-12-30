@@ -1382,10 +1382,8 @@ void State::step(const Image &image,const FlowInstruction &flow,const FunctionOp
         save(dst,src);
         if (exchange_pair) save(src,dst);
     }
-    if (n==2 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64 &&
-        ((m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==src.reg.value) ||
-         (m==ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY && ins.address_width==64 &&
-          src.mem.base==dst.reg.value && !src.mem.disp.value && src.mem.index==ZYDIS_REGISTER_NONE))) return;
+    const auto self=Win64Setup::self_copy(ins,ops);
+    if (self==64) return;
     if (m==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64) {
         if (!named && !folded && pushed_literal(ins,ops)) top={pushed_number(ins,ops),8};
         if (n && dst.type==ZYDIS_OPERAND_TYPE_REGISTER && (frame_sources&frame_operand(dst.reg.value)))
@@ -1441,11 +1439,7 @@ void State::step(const Image &image,const FlowInstruction &flow,const FunctionOp
             r.vector_live=r.possible_scalar=m!=ZYDIS_MNEMONIC_VZEROALL;
         }
     }
-    // MOV r32,r32 has the same effect on a submitted value as
-    // XCHG r32,r32. Truncate its provenance without adding a setter.
-    if (m==ZYDIS_MNEMONIC_MOV && n==2 && !named && dst.size==32 &&
-        dst.type==ZYDIS_OPERAND_TYPE_REGISTER && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-        dst.reg.value==src.reg.value) {
+    if (self==32 && !named) {
         const int id=gpr_number(dst.reg.value);
         if (id>=0 && integer(id).prepared()) return exchange(id,id,32);
     }
@@ -1594,7 +1588,6 @@ void State::step(const Image &image,const FlowInstruction &flow,const FunctionOp
         image.xref_dirs.relocations.present)
         literal=image.fixed_word(ip+ins.raw.imm[0].offset,64);
     int pointer=unknown;
-    bool self=false;
     if (n>=2 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(dst.reg.value)>=0) {
         const auto id=gpr_number(dst.reg.value);
         if (m==ZYDIS_MNEMONIC_MOV && dst.size==64 && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
@@ -1604,13 +1597,9 @@ void State::step(const Image &image,const FlowInstruction &flow,const FunctionOp
             pointer=outside;
         } else if (m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
             const auto source=gpr_number(src.reg.value);
-            if (source>=0) {
-                if (dst.size==64) pointer=address[source];
-                self=source==id && dst.reg.value==src.reg.value;
-            }
+            if (source>=0 && dst.size==64) pointer=address[source];
         } else if (lea && src.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.size==64) {
             pointer=memory(ins,src);
-            self=src.mem.base==dst.reg.value && !src.mem.disp.value && src.mem.index==ZYDIS_REGISTER_NONE;
         } else if (m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.size==64) {
             const auto at=memory(ins,src);
             if (at>=0 && at<int(limit) && !(at%8) && stack[at/8].bits==64)
@@ -1705,7 +1694,6 @@ void State::step(const Image &image,const FlowInstruction &flow,const FunctionOp
             if (id==4) return uncertain();
             const bool direct=!j && n && !named && m!=ZYDIS_MNEMONIC_XCHG && !self;
             const auto width=high_byte(v.reg.value) ? 0 : static_cast<Byte>(v.size);
-            if (self && !j && width==64) continue;
             // The high product and the remainder are new values even
             // when the dividend reads the old RDX:RAX pair. A hidden
             // update of a string cursor or a conditional write isn't.
@@ -1714,11 +1702,7 @@ void State::step(const Image &image,const FlowInstruction &flow,const FunctionOp
                  (n==1 && (m==ZYDIS_MNEMONIC_DIV || m==ZYDIS_MNEMONIC_IDIV ||
                            m==ZYDIS_MNEMONIC_MUL || m==ZYDIS_MNEMONIC_IMUL)))) ||
                 (m==ZYDIS_MNEMONIC_MULX && j==1 && n==3));
-            // MOV edx,edx is a real zero extension. It neither supplies
-            // a fresh argument nor turns an independent integer into an
-            // escaping frame pointer. Keep uncertain frame aliases open.
-            const bool narrow_self=!j && self && !named && width==32 && !conditional &&
-                m==ZYDIS_MNEMONIC_MOV && address[id]==outside;
+            const bool narrow_self=!j && self==32 && !named && !conditional && address[id]==outside;
             // CDQE is a sign extension of EAX, often the second
             // factor of a scaled address. It does not create a fresh
             // setter or preserve a literal or the high zero bits.

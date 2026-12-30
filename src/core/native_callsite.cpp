@@ -2216,6 +2216,7 @@ public:
         if (found==args.end()) return true;
         const unsigned i=static_cast<unsigned>(found-args.begin());
         if (i>=layout.count || !layout.bits[i]) return false;
+        if (!op.names && Win64Setup::self_copy(ins,op.ops)>=32) return true;
         // A later complete assignment to this same argument replaces
         // an earlier temporary. Keep scanning for *other* slots and for
         // writes to outgoing stack arguments, including on other arms.
@@ -2577,14 +2578,13 @@ public:
                 const auto mask=1u<<slot;
                 if (slot>=shape.count || !(row.live&mask)) continue;
                 const auto m=op.ins.mnemonic;
-                if (paths && !j && v.size>=32 && shape.bits[slot]>=32 && !op.names &&
-                    v.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
-                    (m==ZYDIS_MNEMONIC_ADD || (m==ZYDIS_MNEMONIC_SUB && !zero(op)))) continue;
-                const auto &src=op.ops[1];
-                const bool self=paths &&
-                    ((m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==v.reg.value) ||
-                     (m==ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.base==v.reg.value &&
-                      src.mem.index==ZYDIS_REGISTER_NONE && !src.mem.disp.value));
+                const bool self=!j && Win64Setup::self_copy(op.ins,op.ops);
+                // A self copy or arithmetic update needs a prior full
+                // setter. Following it within this block does not grant
+                // permission to borrow definitions from another path.
+                if (follow && !j && v.size>=32 && shape.bits[slot]>=32 && !op.names &&
+                    (self || (v.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                     (m==ZYDIS_MNEMONIC_ADD || (m==ZYDIS_MNEMONIC_SUB && !zero(op)))))) continue;
                 const bool defined=!j && (v.size>=32 || low_register(v)) && (v.size==32 || v.size>=shape.bits[slot]) &&
                     !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) && direct_definition(op) && !self;
                 row.apply(defined ? 0 : mask,mask);
