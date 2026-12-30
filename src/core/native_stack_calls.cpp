@@ -2356,6 +2356,7 @@ struct Binding {
     WinStackUse use;
     unsigned missing=0,holes=0,fresh=0;
     Byte competing=0;
+    unsigned single_sources=0;
     bool peer=false,restores_next=false,open_tail=false,stale_bank=false;
     bool checked_reload=false,open_reload=false,addressed=false,shifted=false;
     bool compared_relay=false;
@@ -2452,13 +2453,19 @@ struct Binding {
     }
 
     bool match(const State &s,const CallInputs &in,unsigned carried=0,bool at_site=false) {
+        if (!use.count || use.count>slots || (!restores_next && s.argument(use.count).possible &&
+            !separate_object(s,use,use.count))) return false;
+        return match_inputs(s,in,carried,at_site);
+    }
+
+    // This does not settle whether a trailing slot is also an input.
+    bool match_inputs(const State &s,const CallInputs &in,unsigned carried=0,bool at_site=false) {
         const auto &trial=in.trial;
         const auto group=(15u&~use.vectors)|(unsigned(use.vectors)<<4);
         const bool complete_group=s.common==group && s.recent==group && !s.duplicates &&
             !use.untyped && !use.physical && !use.gaps && !use.relayed && !use.setters &&
             std::ranges::all_of(use.bits,[](Byte width){return width!=0;});
         if (!use.count || use.count>slots || s.room<first+8*use.count || !s.closed || s.skew) return false;
-        if (!restores_next && s.argument(use.count).possible && !separate_object(s,use,use.count)) return false;
         // An unresolved write discards every potentially affected slot.
         // A later complete submission on all paths proves those bytes
         // again, but does not settle the end of an open prototype. A
@@ -2738,6 +2745,7 @@ struct Binding {
                 if (slot.source<=16) {
                     v={Value::Register,static_cast<U64>(ZYDIS_REGISTER_RAX+slot.source-1),slot.bits};
                     v.writer=slot.writer;
+                    v.single_source=(single_sources&(1u<<i))!=0;
                 } else v={Value::Vector,static_cast<U64>(slot.source-17),slot.bits};
                 any=true;
             } else if (slot.writer && !slot.mixed) {
@@ -3800,24 +3808,26 @@ struct WinStackCalls::Index {
         return true;
     }
 
-    bool saved_submission(const Image &image,const FunctionCode &code,U32 target,U32 entry,U32 pc,
-                          const State &s,const CallInputs &layout,const WinEntryReads &audit,Binding &binding) {
-        const auto &use=binding.use;
-        if (binding.restores_next || binding.holes ||
-            !use.count || use.count>=slots || use.open || use.declared || use.physical || use.untyped ||
-            use.gaps || use.vectors || use.floating || use.setters || use.relayed || use.check_return ||
-            layout.encoded || layout.required || layout.unsupported_vectors || !audit.complete ||
-            !audit.independent_return || audit.self_call || audit.escaped || audit.indexed ||
-            audit.bytes!=audit.needed || !audit.observed_positions(use,0) || !code.local_dispatch_closed() ||
-            !s.closed || s.skew || s.frame_unknown || s.unbounded_store || s.duplicates ||
-            s.common!=15 || s.recent!=15 || s.continuous!=15 || !s.argument(use.count).possible ||
-            s.room!=snapshot->locals.space || s.frame_limit<int(s.room)) return false;
-        U32 earliest=pc;
-        for (unsigned i=0;i<use.count;++i) {
-            const auto &v=s.argument(i);
-            if (!v.exact(use.stack[i])) return false;
-            earliest=std::min(earliest,v.writer);
-        }
+    // The caller's slot summary excludes unexposed external pointers.
+    // A new physical annotation also needs the actual writer on every
+    // edge. Unresolved stores cannot serve as a disjointness witness.
+    BraunSSA::Sources slot_writers(const Image &image,const FunctionCFG &cfg,U32 entry,unsigned at,
+                                   unsigned index,unsigned bits,unsigned &budget) const {
+        if (!cfg.partition_valid || cfg.instructions.size()!=writes.size() || at>=writes.size())
+            return {{},false,true};
+        return MemorySSA(cfg,entry,at,budget,{first+8*index,bits},[&](unsigned i) {
+            const auto &f=cfg.instructions[i];
+            const auto op=cfg.micro_ir().read(image,f.ip,f.length);
+            if (!op || f.interrupt || f.flow==Flow::Call || micro::opaque(*op.ins) || op.gpr(4).written)
+                return MemoryDef::barrier();
+            if (!op.memory().writes) return MemoryDef{};
+            return writes[i].at==outside ? MemoryDef::barrier() : writes[i].definition();
+        }).sources();
+    }
+
+    bool confirmed_saves(const Image &image,const FunctionCode &code,U32 pc,const State &s,
+                         const WinStackUse &use,U32 earliest) {
+        if (s.frame_unknown) return false;
         U64 mask=0;
         for (unsigned i=use.count;i<=slots;++i) {
             const auto &v=s.argument(i);
@@ -3830,25 +3840,75 @@ struct WinStackCalls::Index {
             const auto store=code.ops.find(v.writer);
             if (store==code.ops.end()) return false;
             const auto op=micro_op(image,code,v.writer,store->second);
-            if (!op || op.ins->mnemonic!=ZYDIS_MNEMONIC_MOV ||
-                op.ins->address_width!=64 || op.ins->operand_count_visible!=2) return false;
-            const auto &dst=op.operands[0],&src=op.operands[1];
-            if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.base!=ZYDIS_REGISTER_RSP ||
-                dst.mem.index!=ZYDIS_REGISTER_NONE || dst.mem.disp.value!=first+8*i ||
-                src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.size!=64 ||
-                gpr_number(src.reg.value)<0 || win64_nonvolatile_gpr(src.reg.value)) return false;
+            if (!op) return false;
+            const auto reg=win64_rsp_copy(*op.ins,op.operands.data(),false,first+8*i);
+            if (reg==ZYDIS_REGISTER_NONE || win64_nonvolatile_gpr(reg)) return false;
             mask|=U64{1}<<(first/8+i);
         }
-        Binding proof=binding;
-        proof.restores_next=true;
-        if (!mask || !proof.match(s,layout) || !proof.prepared(s) || proof.holes || proof.missing ||
-            proof.stale_bank || proof.shifted || proof.open_tail) return false;
         // Spend at most one of this site's independent rechecks.
         const auto cap=std::min(win64_read_limit-unsigned(std::popcount(mask)),extra_work);
         AbiBudget cost{cap};
         const bool reloaded=retained_slots(image,code,pc,mask,cost);
         extra_work-=cap-cost.remaining;
-        if (!reloaded) return false;
+        return reloaded;
+    }
+
+    bool saved_submission(const Image &image,const FunctionCode &code,U32 target,U32 entry,U32 pc,
+                          const State &s,const CallInputs &layout,const WinEntryReads &audit,Binding &binding) {
+        const auto &use=binding.use;
+        if (binding.restores_next || binding.holes ||
+            !use.count || use.count>=slots || use.open || use.declared || use.physical || use.untyped ||
+            use.gaps || use.vectors || use.floating || use.setters || use.relayed || use.check_return ||
+            layout.encoded || layout.required || layout.unsupported_vectors || !audit.complete ||
+            !audit.independent_return || audit.self_call || audit.escaped || audit.indexed ||
+            audit.bytes!=audit.needed || !code.local_dispatch_closed() ||
+            !s.closed || s.skew || s.unbounded_store || s.duplicates ||
+            s.common!=15 || s.recent!=15 || s.continuous!=15 || !s.argument(use.count).possible ||
+            s.room!=snapshot->locals.space || s.frame_limit<int(s.room)) return false;
+        U32 earliest=pc;
+        for (unsigned i=0;i<use.count;++i) {
+            const auto &v=s.argument(i);
+            if (!v.exact(use.stack[i])) return false;
+            earliest=std::min(earliest,v.writer);
+        }
+        Binding proof=binding;
+        const bool split=!s.argument(use.count).writer;
+        if (!audit.observed_positions(use,split ? 15 : 0) ||
+            (split && s.clobber_from!=outside && s.clobber_from<int(first+8*use.count))) return false;
+        if (!proof.match_inputs(s,layout) || !proof.prepared(s) || proof.holes || proof.missing ||
+            proof.stale_bank || proof.shifted || proof.open_tail) return false;
+        // A non-unique trailing writer leaves the extent open. Independent
+        // incoming reads still corroborate every displayed physical setting.
+        if (split) {
+            const auto &cfg=function_cfg(image,code);
+            const auto at=cfg.index_at(pc);
+            const auto cap=std::min(win64_read_limit,extra_work);
+            AbiBudget cost{cap};
+            bool exact=true;
+            for (unsigned i=0;exact && i<use.count;++i) {
+                const auto reaching=slot_writers(image,cfg,entry,at,i,use.stack[i],cost.remaining);
+                exact=!reaching.from_entry && !reaching.unresolved && reaching.writers.size()==1 &&
+                    cfg.instructions[reaching.writers.front()].ip==s.argument(i).writer;
+            }
+            // A unique store may still take its register from a phi.
+            // Slot::source already excludes changes after that store.
+            for (unsigned i=0;exact && cost.remaining && i<use.count;++i) {
+                const auto &v=s.argument(i);
+                if (!v.source || v.source>16 || v.literal>=v.bits || v.pointer>=0) continue;
+                const SSARegister reg{SSARegister::Bank::Gpr,v.source-1u,fixed_width::low(v.bits)};
+                const auto origin=BraunSSA(cfg,entry,cfg.index_at(v.writer),cost.remaining,image,reg).sources();
+                if (origin.unresolved || origin.writers.size()+origin.from_entry!=1) continue;
+                if (!origin.from_entry) {
+                    if (!cost.spend()) break;
+                    const auto &row=cfg.instructions[origin.writers.front()];
+                    const auto op=cfg.micro_ir().read(image,row.ip,row.length);
+                    if (!op || reg.access(op).replaced!=reg.bits) continue;
+                }
+                proof.single_sources|=1u<<i;
+            }
+            extra_work-=cap-cost.remaining;
+            if (!exact) return false;
+        } else if (!confirmed_saves(image,code,pc,s,use,earliest)) return false;
         // Neither the saved site nor any other site in this owner may
         // vote for the shorter extent. Two independent owners must agree.
         auto other=proof.evidence(layout,s);
@@ -3858,6 +3918,8 @@ struct WinStackCalls::Index {
         other.required=15;
         bool longer=false;
         if (!accepts(image,target,entry,other,use.count,true,longer)) return false;
+        proof.restores_next=!split;
+        proof.use.physical=split;
         binding=proof;
         return true;
     }

@@ -338,6 +338,7 @@ struct FunctionCode {
             Kind kind=Missing;
             // A physical write may cover more bytes than the callee read.
             std::uint8_t write_bits=0;
+            bool single_source=false;
             // Even for a live Register, the source bytes are only
             // proved at this unique reaching store.
             std::uint32_t writer=0;

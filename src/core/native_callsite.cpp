@@ -6545,7 +6545,7 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
         return "mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*slot)+"]";
     };
     if (site.prepared_values) {
-        const auto [kind,written,writer,raw]=(*site.prepared_values)[slot];
+        const auto [kind,written,single_source,writer,raw]=(*site.prepared_values)[slot];
         if (focus && written) bits=written;
         const auto assignment=[&](const std::string &value) {
             return location()+"="+value+(focus && writer ? "@+0x"+hex_rva(writer) : "");
@@ -6564,7 +6564,7 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
         }
         // A partial list identifies each physical location explicitly.
         // Never replace it with an unlabelled positional expression.
-        if (site.incomplete && kind==Value::Register && site.inputs!=15 && written==bits)
+        if (site.incomplete && kind==Value::Register && (site.inputs!=15 || single_source) && written==bits)
             return assignment(ZydisRegisterGetString(physical_register(static_cast<Reg>(raw),bits)));
         if (site.incomplete && kind!=Value::Number && kind!=Value::Address) return location();
         switch (kind) {
@@ -6963,7 +6963,22 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                             op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
                             input=stack_argument(image,*observed,unsigned(slot),focus ? &code : nullptr);
                         shown_stack|=1u<<slot;
-                    } else if (input==stack_argument(image,*observed,unsigned(slot))) shown_stack|=1u<<slot;
+                    } else {
+                        const auto evidence=stack_argument(image,*observed,unsigned(slot));
+                        const bool same=value && value->writer==at;
+                        if (same && value->single_source && input.starts_with("[rsp+") &&
+                            evidence=="mem"+std::to_string(dst.size)+input) input=evidence;
+                        if (input==evidence || (same && evidence.find('=')==evidence.npos &&
+                            input.starts_with(evidence+"="))) {
+                            if (!focus || !same) shown_stack|=1u<<slot;
+                            else if (slot<static_cast<int>(values.size()-4)) {
+                                auto &origin=values[4+slot];
+                                origin=stack_argument(image,*observed,unsigned(slot),&code,
+                                                      selected ? focus : nullptr,statement);
+                                if (origin==evidence || origin==input+"@+0x"+hex_rva(at)) shown_stack|=1u<<slot;
+                            }
+                        }
+                    }
                 }
             }
         }
