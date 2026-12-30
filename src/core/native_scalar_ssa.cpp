@@ -204,77 +204,48 @@ struct ScalarPlan {
     // both directions to label regions, without per-block bit matrices.
     bool regions(const Image &image,bool factor) {
         const auto count=blocks.size();
-        std::vector<unsigned> offsets(count+1),reverse(count+1),edges;
-        edges.reserve(count*2);
-        for (unsigned i=0;i<exit;++i) {
-            blocks[i].each([&](unsigned dst) {
-                edges.push_back(dst);
-                ++reverse[dst+1];
-            });
-            offsets[i+1]=static_cast<unsigned>(edges.size());
-        }
-        offsets.back()=offsets[exit];
-        for (unsigned i=0;i<count;++i) reverse[i+1]+=reverse[i];
-        std::vector<unsigned> parents(edges.size());
-        auto cursors=reverse;
-        for (unsigned i=0;i<exit;++i)
-            blocks[i].each([&](unsigned dst) {parents[cursors[dst]++]=i;});
-        const auto incoming=[&](unsigned id) {
-            return std::span(parents).subspan(reverse[id],reverse[id+1]-reverse[id]);
-        };
-        const auto &dom=dominance.emplace(0,offsets,edges,[&](unsigned id,auto visit) {
-            for (auto pred:incoming(id)) visit(pred);
-        });
-        std::vector<std::vector<unsigned>> latches(count);
-        for (unsigned i=0;i<count;++i) {
-            if (!dom.reachable(i)) return false;
-            blocks[i].each([&](unsigned dst) {
-                if (dom.dominates(dst,i)) latches[dst].push_back(i);
-            });
-        }
+        CFGOrder forward,incoming;
+        if (!forward.link(unsigned(count),count*2,[&](unsigned id,auto &edges) {
+                if (id<exit) blocks[id].each([&](unsigned dst){edges.push_back(dst);});
+                return true;
+            }) || !forward.regions(incoming,dominance)) return false;
+        const auto &dom=*dominance;
+        std::vector<unsigned> tails;
         if (factor) {
             bool changed=false;
-            for (const auto &tails:latches)
+            for (unsigned head=0;head<exit;++head) {
+                incoming.latches(dom,head,tails);
                 if (tails.size()>1) changed|=factor_latches(image,tails);
+            }
             if (changed) return regions(image,false);
         }
-        const Dominators post(exit,reverse,parents,[&](unsigned id,auto visit) { blocks[id].each(visit); });
+        const Dominators post(exit,incoming.offsets,incoming.edges,[&](unsigned id,auto visit) {
+            for (auto dst:forward.successors(id)) visit(dst);
+        });
         for (unsigned i=0;i<exit;++i) {
             if (!post.reachable(i)) return false;
             auto &block=blocks[i];
             block.required=dom.dominates(i,exit);
             block.join=post.immediate(i);
-            if (incoming(i).size()==1) block.only_pred=incoming(i).front();
+            if (const auto pred=incoming.successors(i);pred.size()==1) block.only_pred=pred.front();
         }
 
-        std::vector<unsigned> member(count,none);
+        std::vector<bool> member(count);
         auto remaining=64*count;
         for (unsigned head=0;head<exit;++head) {
-            const auto &tails=latches[head];
+            incoming.latches(dom,head,tails);
             if (tails.empty()) continue;
             cyclic=true;
             auto &h=blocks[head];
             h.latch=tails.front();
-            // All edges back to a top-tested loop are one iteration
-            // region. Stop the reverse walk at the header itself.
-            const auto include=[&](unsigned id) {
-                if (member[id]==head) return;
-                member[id]=head;
-                h.loop.push_back(id);
-            };
-            include(head);
-            for (auto id:tails) include(id);
-            for (std::size_t i=1;i<h.loop.size();++i) {
-                const auto id=h.loop[i];
-                if (!dom.dominates(head,id)) return false;
-                const auto pred=incoming(id);
-                if (pred.size()>remaining) return false;
-                remaining-=pred.size();
-                for (auto from:pred) include(from);
-            }
+            if (!incoming.natural_loop(head,tails,h.loop,member,[&](unsigned id,auto pred) {
+                    if (!dom.dominates(head,id) || pred.size()>remaining) return false;
+                    remaining-=pred.size();
+                    return true;
+                })) return false;
             // A normal exit must belong to the header or sole latch.
             // Additional escapes must separately prove a pure return.
-            const auto outside=[&](unsigned id) {return id!=none && member[id]!=head;};
+            const auto outside=[&](unsigned id) {return id!=none && !member[id];};
             const auto guard=outside(h.next) || outside(h.taken) ? head : h.latch;
             if (guard!=head && tails.size()!=1) return false;
             for (auto id:h.loop) {
@@ -289,6 +260,7 @@ struct ScalarPlan {
                 }
             }
             if (h.exit==none) return false;
+            for (auto id:h.loop) member[id]=false;
         }
         return true;
     }

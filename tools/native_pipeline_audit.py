@@ -424,6 +424,28 @@ def joint_consumers(data):
            "pending.emplace_back(entry,0)", "pending.emplace_back(code.ops.find(*op.direct),bits)")
     if all(w in returns for w in required) and not any(w in returns for w in old):
         shared["exit-values"] = "BraunSSA"
+    # Graph and Joins still own layout choices. Require the same
+    # predecessor and loop primitives for physical and rendered regions.
+    layout = data.get(filename("schedule"), "")
+    rejoin = data.get(filename("rejoin"), "")
+    scalar = data.get(filename("scalar_ssa"), "")
+    projection = (all(w in graph for w in ("predecessor_slots(offsets,parents)", "predecessor_slots(ends,reverse.edges)",
+                                           "void CFGOrder::latches(", "dominance.emplace(0,offsets,edges,"))
+                  and all(w in edges for w in ("visit_components(i,mark,next,close,", "FunctionCFG::reaching(head,nodes,member,",
+                                               "dest!=id && marks[dest].ancestor && !back(dest,id)")))
+    schedule = ("flow.regions(parents,dom)", "b.pred=parents.successors(i)", "flow.traverse(0,true)",
+                "parents.latches(*dom,v,tails)", "parents.natural_loop(v,tails,members,inside,")
+    old = ("unsigned> offsets,edges,parents,order", "parents.resize(edges.size())", "auto cursor=offsets;",
+           "stack.push_back(u);", "dom.emplace(0,offsets,edges,")
+    if (projection and all(w in layout for w in schedule) and not any(w in layout for w in old)
+            and "forward.regions(incoming,dominance)" in scalar and "incoming.natural_loop(head,tails,h.loop," in scalar
+            and "std::vector<std::vector<unsigned>> latches" not in scalar and "auto cursors=reverse;" not in scalar):
+        shared["region-schedule"] = "CFGOrder"
+    loops = ("forward.transpose(parents,true)", "forward.traverse(0,false,", "ring(head,tail,parents,local,fuel)",
+             "parents.successors(i)", "FunctionCFG::reaching(head,names,local,incoming,admit)")
+    old = ("struct Arc {", "parents(nodes.size(),none)", "arcs.push_back(", "seen[v]++", "path.push_back(next)")
+    if projection and all(w in rejoin for w in loops) and not any(w in rejoin for w in old):
+        shared["join-regions"] = "CFGOrder"
     return shared
 
 

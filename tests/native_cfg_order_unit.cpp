@@ -237,6 +237,102 @@ void consumers() {
     require(!unused_bits(cfg,1,2u,empty,ample,use),"unfunded decode");
 }
 
+// Compare projected regions with reachability on the original graph.
+// Duplicate alternating destinations to model several physical slots.
+void region_orders(const Graph &adjacency) {
+    CFGOrder forward,reverse;
+    std::optional<Dominators> dom;
+    std::array<std::vector<unsigned>,count> expected;
+    require(forward.link(count,count*2,[&](unsigned i,auto &out) {
+        for (unsigned j=0;j<count;++j) if (adjacency[i]&(1u<<j))
+            for (unsigned copy=0;copy<=((i^j)&1);++copy) {
+                out.push_back(j);
+                expected[j].push_back(i);
+            }
+        return true;
+    }),"projection");
+    CFGOrder descending;
+    require(forward.transpose(descending,true),"latest incoming edge first");
+    for (unsigned i=0;i<count;++i) {
+        const auto list=descending.successors(i);
+        require(std::equal(list.begin(),list.end(),expected[i].rbegin(),expected[i].rend()),
+                "descending predecessor order");
+    }
+
+    // The renderer considers all disconnected components. Siblings
+    // already finished may still be active members of a larger SCC.
+    std::vector<std::pair<unsigned,unsigned>> wanted,observed;
+    unsigned visited=0,active=0;
+    auto collect=[&](auto &self,unsigned i)->void {
+        visited|=1u<<i;
+        active|=1u<<i;
+        for (unsigned j=0;j<count;++j) if (adjacency[i]&(1u<<j))
+            for (unsigned copy=0;copy<=((i^j)&1);++copy) {
+                if (!(visited&(1u<<j))) self(self,j);
+                else if (i!=j && (active&(1u<<j))) wanted.emplace_back(j,i);
+            }
+        active&=~(1u<<i);
+    };
+    for (unsigned i=0;i<count;++i) if (!(visited&(1u<<i))) collect(collect,i);
+    require(forward.traverse(0,false,[&](unsigned head,unsigned tail) {
+        observed.emplace_back(head,tail);
+        return true;
+    }) && wanted==observed,"renderer back edges");
+    if (!wanted.empty()) {
+        unsigned calls=0;
+        require(!forward.traverse(0,false,[&](unsigned,unsigned) {++calls;return false;}) &&
+                calls==1,"stop after first reduction");
+    }
+    const bool complete=reachable(adjacency,0)==(1u<<count)-1;
+    require(forward.regions(reverse,dom)==complete,"region reachability");
+    for (unsigned i=0;i<count;++i)
+        require(std::ranges::equal(reverse.successors(i),expected[i]),"predecessor order and slot count");
+    if (!complete) return;
+
+    std::vector<unsigned> latches,members;
+    std::vector<bool> seen(count);
+    for (unsigned head=0;head<count;++head) {
+        reverse.latches(*dom,head,latches);
+        std::vector<unsigned> actual;
+        const auto without=reachable(adjacency,0,head);
+        unsigned mask=1u<<head;
+        for (auto p:expected[head]) if (!(without&(1u<<p))) {
+            actual.push_back(p);
+            mask|=1u<<p;
+        }
+        require(actual==latches,"all physical back edges");
+        if (actual.empty()) continue;
+        members.clear();
+        unsigned inspected=0;
+        require(reverse.natural_loop(head,latches,members,seen,[&](unsigned id,auto) {
+            require(id!=head && !(inspected&(1u<<id)),"loop duplicates");
+            inspected|=1u<<id;
+            return true;
+        }),"natural loop");
+        for (unsigned i=0;i<count;++i) if (reachable(adjacency,i,head)&mask) mask|=1u<<i;
+        require((inspected|(1u<<head))==mask && members.front()==head &&
+                members.size()==std::popcount(mask),"natural loop boundary");
+        for (auto i:members) seen[i]=false;
+    }
+    for (bool backward:{false,true}) {
+        if (backward) require(forward.traverse(0,true),"opposite branch order");
+        std::vector<unsigned> order;
+        unsigned visited=0;
+        auto walk=[&](auto &self,unsigned i)->void {
+            if (visited&(1u<<i)) return;
+            visited|=1u<<i;
+            for (unsigned k=0;k<count;++k) {
+                const auto dst=backward ? count-k-1 : k;
+                if (adjacency[i]&(1u<<dst)) self(self,dst);
+            }
+            order.push_back(i);
+        };
+        walk(walk,0);
+        require(std::equal(order.begin(),order.end(),forward.schedule.rbegin(),forward.schedule.rend()),
+                "projected postorder");
+    }
+}
+
 void graphs() {
     FlowListing listing;
     for (unsigned i=0;i<count;++i) {
@@ -257,6 +353,7 @@ void graphs() {
         }
         // Keep the original unconfirmed jump graph for order checks.
         // Only a verified table can close all live exits.
+        region_orders(adjacency);
         FunctionCFG cfg(listing),closed(verified);
         for (unsigned root=0;root<count;++root) {
             liveness(closed,adjacency,root,bits);
@@ -483,6 +580,16 @@ void partition() {
     require(order==std::vector<unsigned>{8,6,7},"first table witness");
     require(refined.table_counts==std::vector<unsigned>{2,1,0},"duplicate multiplicity");
     require(refined.acyclic_order(0).size()==5,"all aliases scheduled");
+    FlowListing mixed;
+    mixed.ops={{1,5,1,Flow::Conditional},{2,UINT32_MAX,1,Flow::IndirectJump},
+               {3,5,1,Flow::Jump},{4,5,1,Flow::Conditional},{5,UINT32_MAX,1,Flow::Stop}};
+    mixed.labels={2,3,4,5};
+    mixed.switches[2].targets={5,3,4,5};
+    const FunctionCFG joins(mixed);
+    require(std::ranges::equal(joins.predecessors(joins.block_at(5)),std::array{
+                joins.block_at(2),joins.block_at(1),joins.block_at(3),joins.block_at(4)}),
+            "table before direct, identical fallthrough once");
+    require(joins.predecessors(joins.block_at(1)).empty(),"entry predecessors");
 }
 }
 

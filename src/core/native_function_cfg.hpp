@@ -1,10 +1,13 @@
 #pragma once
 #include "native_flow.hpp"
+#include "native_dominance.hpp"
+#include "native_components.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <map>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -300,6 +303,84 @@ struct CFGOrder {
     std::vector<unsigned> offsets,edges,schedule;
     std::vector<bool> in_loop;
     bool cyclic=false;
+
+    // Supply the final successors of a projection in visit order. A
+    // folded test or a table may keep several arcs to the same block.
+    template<class Emit>
+    bool link(unsigned count,std::size_t estimate,Emit emit) {
+        if (!count || !offsets.empty()) return false;
+        offsets.reserve(count+1);
+        edges.reserve(estimate);
+        offsets.push_back(0);
+        for (unsigned i=0;i<count;++i) {
+            if (!emit(i,edges) || edges.size()>UINT32_MAX) return false;
+            offsets.push_back(unsigned(edges.size()));
+        }
+        return true;
+    }
+    // Region reduction can start in a component unreachable from block
+    // zero. Report only edges to active DFS ancestors, never to a finished
+    // sibling which is still waiting in the SCC stack.
+    template<class Back=std::nullptr_t>
+    bool traverse(unsigned root,bool reversed=false,Back back=nullptr) {
+        constexpr bool forest=!std::is_same_v<Back,std::nullptr_t>;
+        if (offsets.empty() || root>=offsets.size()-1) return false;
+        const auto count=offsets.size()-1;
+        schedule.clear();
+        cyclic=false;
+        if constexpr (!forest) {
+            schedule.reserve(count);
+            in_loop.assign(count,false);
+        }
+        struct Mark : ComponentMark {bool ancestor=false;};
+        std::vector<Mark> marks(count);
+        const auto next=[&](unsigned id,std::size_t &cursor,unsigned &dest) {
+            const auto out=successors(id);
+            if constexpr (forest) marks[id].ancestor=cursor<out.size();
+            if (cursor==out.size()) return NextEdge::Done;
+            dest=out[reversed ? out.size()-1-cursor : cursor];
+            ++cursor;
+            if (dest>=count) return NextEdge::Exhausted;
+            if constexpr (forest)
+                if (dest!=id && marks[dest].ancestor && !back(dest,id)) return NextEdge::Exhausted;
+            return NextEdge::Visit;
+        };
+        const auto close=[&](std::span<const unsigned> group,unsigned) {
+            if constexpr (forest) return true;
+            if (group.size()>1 || std::ranges::find(successors(group[0]),group[0])!=successors(group[0]).end()) {
+                for (auto id:group) in_loop[id]=true;
+                cyclic=true;
+            }
+            return true;
+        };
+        const auto mark=[&](unsigned id)->ComponentMark & {return marks[id];};
+        for (unsigned i=root;i<count;++i) {
+            if (!marks[i].visit && !visit_components(i,mark,next,close,forest ? nullptr : &schedule)) return false;
+            if constexpr (!forest) break;
+        }
+        if constexpr (forest) return true;
+        std::reverse(schedule.begin(),schedule.end());
+        return schedule.size()==count;
+    }
+    bool transpose(CFGOrder &reverse,bool newest_first=false) const;
+    // Bind normal edges to their inverse and compute entry dominators.
+    // Do not publish a region schedule with unreachable blocks.
+    bool regions(CFGOrder &reverse,std::optional<Dominators> &dominance);
+    void latches(const Dominators &dom,unsigned head,std::vector<unsigned> &tails) const;
+
+    // Called on the inverse relation. Seed all latches at once, then
+    // walk only their predecessors, never the entry edges of the head.
+    template<class Inspect>
+    bool natural_loop(unsigned head,std::span<const unsigned> tails,std::vector<unsigned> &nodes,
+                      std::vector<bool> &member,Inspect inspect) const {
+        const auto incoming=[&](unsigned id,unsigned row)->std::optional<std::span<const unsigned>> {
+            if (!row) return tails;
+            const auto pred=successors(id);
+            if (!inspect(id,pred)) return {};
+            return pred;
+        };
+        return FunctionCFG::reaching(head,nodes,member,incoming);
+    }
 
     // A private exit mask can suppress ordinary successors for a
     // hypothetical call effect. EH roots never propagate as normal edges.

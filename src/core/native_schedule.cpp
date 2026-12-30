@@ -1,6 +1,6 @@
 #include "native_function.hpp"
 #include "native_choices.hpp"
-#include "native_dominance.hpp"
+#include "native_function_cfg.hpp"
 #include "native_integer_select.hpp"
 #include "native_state_dispatch.hpp"
 #include "native_use.hpp"
@@ -29,7 +29,7 @@ struct Block {
     unsigned table=none,parent=none,shortcut=none;
     bool header=false,shared=false,case_entry=false;
     bool own_yes=false,own_no=false;
-    std::span<unsigned> pred;
+    std::span<const unsigned> pred;
     std::vector<unsigned> joins,after;
 
     bool owns(unsigned u) const {
@@ -43,7 +43,7 @@ struct Graph {
     std::span<const std::size_t> ids;
     std::vector<Step> steps;
     std::vector<Block> blocks;
-    std::vector<unsigned> offsets,edges,parents,order;
+    CFGOrder flow,parents;
     std::optional<Dominators> dom;
     // Each test has at most one projectable input, the row immediately
     // preceding it. Key by that choice, never by a vector element address.
@@ -938,13 +938,8 @@ struct Graph {
             b.end=i+(steps[i].kind==StepKind::Action || steps[i].kind==StepKind::Stop || steps[i].kind==StepKind::Choice);
             ++i;
         }
-        // Store both directions densely. The transpose also supplies
-        // predecessor lists to dominance, loop recovery and scheduling.
-        offsets.reserve(blocks.size()+1);
-        edges.reserve(2*blocks.size());
         unsigned table=0;
-        for (unsigned i=0;i<blocks.size();++i) {
-            offsets.push_back(static_cast<unsigned>(edges.size()));
+        const auto emit=[&](unsigned i,auto &edges) {
             auto &b=blocks[i];
             if (table<tables.size() && b.tail==tables[table].tail) {
                 b.table=table++;
@@ -963,24 +958,14 @@ struct Graph {
                 edges.push_back(dest);
                 return true;
             };
-            if (!connect(tail.yes,b.yes) || !connect(tail.no,b.no)) return false;
-        }
-        offsets.push_back(static_cast<unsigned>(edges.size()));
-        parents.resize(edges.size());
-        unsigned used=0;
-        for (auto &b:blocks) {
-            const auto count=steps[b.first].incoming;
-            if (count>parents.size()-used) return false;
-            b.pred=std::span(parents).subspan(used,count);
-            used+=count;
-        }
-        if (used!=edges.size()) return false;
+            return connect(tail.yes,b.yes) && connect(tail.no,b.no);
+        };
+        if (!flow.link(unsigned(blocks.size()),2*blocks.size(),emit) || !flow.regions(parents,dom)) return false;
         for (unsigned i=0;i<blocks.size();++i) {
-            for (auto e=offsets[i];e<offsets[i+1];++e) {
-                auto &b=blocks[edges[e]];
-                if (b.forward>=b.pred.size()) return false;
-                b.pred[b.forward++]=i;
-            }
+            auto &b=blocks[i];
+            b.pred=parents.successors(i);
+            if (steps[b.first].incoming!=b.pred.size()) return false;
+            b.forward=unsigned(b.pred.size());
         }
         for (unsigned i=0;i<steps.size();++i) {
             if (steps[i].kind!=StepKind::Skip || !row(i).text.starts_with('L')) continue;
@@ -1140,7 +1125,7 @@ struct Graph {
     // their guards. Outer back edges remain explicit jumps to real RVAs.
     // Use weight as scratch until measure() computes the lexical sizes.
     void limit_nesting() {
-        for (auto it=order.rbegin();it!=order.rend();++it) {
+        for (auto it=flow.schedule.rbegin();it!=flow.schedule.rend();++it) {
             auto &b=blocks[*it];
             if (!b.header) continue;
             ++b.weight;
@@ -1151,7 +1136,7 @@ struct Graph {
         }
         // Parents precede their children. Only continue shortening a
         // nest if its enclosing loop already exceeded the depth budget.
-        for (auto v:order) {
+        for (auto v:flow.schedule) {
             auto &b=blocks[v];
             const bool lifted=b.loop!=none && !blocks[b.loop].header;
             if (lifted) b.loop=blocks[b.loop].loop;
@@ -1167,38 +1152,31 @@ struct Graph {
     // remain explicit. Only dominated back edges define structured loops.
     bool organize() {
         const auto size=static_cast<unsigned>(blocks.size());
-        order.reserve(size);
-        dom.emplace(0,offsets,edges,[&](unsigned v,auto add){
-            for (auto u:blocks[v].pred) add(u);
-        },&order);
-        if (order.size()!=size) return false;
-        std::reverse(order.begin(),order.end());
-        std::vector<unsigned> stack;
-        // Visit outer headers first. The predecessor closure of all latches
-        // defines one natural loop. Each node remembers only its nearest loop.
+        std::vector<unsigned> tails,members;
+        std::vector<bool> inside(size);
+        // Nested headers consume the same node budget as before. The
+        // inverse graph owns both latch discovery and the loop closure.
         unsigned budget=32*size,headers=0;
-        for (auto v:order) {
+        for (auto v:flow.schedule) {
+            parents.latches(*dom,v,tails);
+            if (tails.empty()) continue;
             auto &b=blocks[v];
-            for (auto u:b.pred) {
-                if (!dom->dominates(v,u)) continue;
-                --b.forward;
-                b.header=true;
-                stack.push_back(u);
-            }
-            if (b.header) ++headers;
-            while (!stack.empty()) {
-                const auto u=stack.back();
-                stack.pop_back();
-                if (u==v || blocks[u].loop==v) continue;
-                if (!budget-- || blocks[u].loop!=b.loop) return false;
-                blocks[u].loop=v;
-                for (auto p:blocks[u].pred) stack.push_back(p);
-            }
+            b.forward-=unsigned(tails.size());
+            b.header=true;
+            ++headers;
+            members.clear();
+            if (!parents.natural_loop(v,tails,members,inside,[&](unsigned u,auto) {
+                    if (!budget || blocks[u].loop!=b.loop) return false;
+                    --budget;
+                    blocks[u].loop=v;
+                    return true;
+                })) return false;
+            for (auto u:members) inside[u]=false;
         }
         if (headers>=layout_levels) limit_nesting();
         // A loop exit can be dominated by a test deep inside the loop.
         // Schedule its continuation after the outermost loop it leaves.
-        for (auto v:order) {
+        for (auto v:flow.schedule) {
             if (!v) continue;
             auto p=dom->immediate(v);
             const auto loop=blocks[v].loop;
@@ -1219,27 +1197,9 @@ struct Graph {
         if (std::none_of(blocks.begin(),blocks.end(),[](const Block &b) {
                 return b.joins.size()>1 || !b.after.empty();
             })) return false;
-        const auto n=static_cast<unsigned>(blocks.size());
-        auto cursor=offsets;
-        std::vector<unsigned> stack,rank(n,none);
-        stack.reserve(n);
-        stack.push_back(0);
-        rank[0]=0;
-        auto last=n;
-        while (!stack.empty()) {
-            const auto v=stack.back();
-            auto &end=cursor[v+1];
-            if (end==offsets[v]) {
-                rank[v]=--last;
-                order[last]=v;
-                stack.pop_back();
-            } else {
-                const auto u=edges[--end];
-                if (rank[u]!=none) continue;
-                rank[u]=0;
-                stack.push_back(u);
-            }
-        }
+        if (!flow.traverse(0,true)) return false;
+        std::vector<unsigned> rank(blocks.size());
+        for (unsigned i=0;i<flow.schedule.size();++i) rank[flow.schedule[i]]=i;
         bool changed=false;
         auto before=[&](unsigned a,unsigned b) {return rank[a]<rank[b];};
         auto arrange=[&](std::vector<unsigned> &list) {
@@ -1255,7 +1215,7 @@ struct Graph {
     }
 
     void measure() {
-        for (auto it=order.rbegin();it!=order.rend();++it) {
+        for (auto it=flow.schedule.rbegin();it!=flow.schedule.rend();++it) {
             auto &b=blocks[*it];
             b.weight=b.tail-b.first+1;
             if (b.own_yes) b.weight+=blocks[b.yes].weight;
@@ -1275,7 +1235,7 @@ struct Graph {
         std::vector<unsigned> outside(blocks.size(),none);
         late.resize(blocks.size(),none);
         bool changed=false,different=false;
-        for (auto v:order) {
+        for (auto v:flow.schedule) {
             const auto &b=blocks[v];
             if (b.after.empty()) continue;
             unsigned main=none,score=0;
@@ -1322,7 +1282,7 @@ struct Graph {
     void place_exits(const std::vector<unsigned> &outside) {
         // Dominators precede their children. Recompute lexical loop
         // membership including any tail moved into a surrounding loop.
-        for (auto v:order) {
+        for (auto v:flow.schedule) {
             auto &b=blocks[v];
             b.joins.clear();
             b.own_yes=b.own_no=false;

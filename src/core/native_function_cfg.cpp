@@ -1,14 +1,21 @@
 #include "native_function_cfg.hpp"
 #include "native_function.hpp"
 #include "native_micro_ir.hpp"
-#include "native_components.hpp"
-#include "native_dominance.hpp"
 #include <type_traits>
 
 namespace dfa::native {
 using U32=std::uint32_t;
 
 namespace {
+// Each count is stored at its destination, followed by a zero sentinel.
+// Fill in reverse transfer order. End cursors become the start offsets,
+// without a cursor copy or any change in the original predecessor order.
+auto predecessor_slots(std::vector<unsigned> &counts,std::vector<unsigned> &parents) {
+    for (std::size_t i=1;i<counts.size();++i) counts[i]+=counts[i-1];
+    parents.resize(counts.back());
+    return [&](unsigned from,unsigned to){parents[--counts[to]]=from;};
+}
+
 // Instruction windows need physical incoming counts. The block graph
 // also distinguishes proven selections from possible indirect edges.
 template<class Source,class Transfer,class Close>
@@ -302,10 +309,10 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
         if (op.flow==Flow::Jump || op.flow==Flow::Conditional) b.taken=block_at(op.target);
         if (connected(b.last)) b.fall=owner[b.last+1];
         if (b.taken!=absent) {
-            ++offsets[b.taken+1];
+            ++offsets[b.taken];
             may_repeat|=b.taken<=i;
         }
-        if (b.fall!=absent && b.fall!=b.taken) ++offsets[b.fall+1];
+        if (b.fall!=absent && b.fall!=b.taken) ++offsets[b.fall];
         if (op.flow==Flow::Conditional) branches.push_back({i,b.taken,b.fall,0});
         if (op.no_return) b.exit=Exit::NoReturn;
         else if (op.flow==Flow::Stop && b.fall==absent) b.exit=Exit::Stop;
@@ -356,18 +363,16 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
         }
         switch_edges.emplace_back(source,dest);
         table_counts.push_back(count);
-        ++offsets[dest+1];
+        ++offsets[dest];
         may_repeat|=dest<=source;
     }
-    for (std::size_t i=1;i<offsets.size();++i) offsets[i]+=offsets[i-1];
-    parents.resize(offsets.back());
-    auto cursors=offsets;
-    for (const auto &[source,dest]:switch_edges) parents[cursors[dest]++]=source;
-    for (unsigned i=0;i<blocks.size();++i) {
+    const auto put=predecessor_slots(offsets,parents);
+    for (auto i=unsigned(blocks.size());i--;) {
         const auto &b=blocks[i];
-        if (b.taken!=absent) parents[cursors[b.taken]++]=i;
-        if (b.fall!=absent && b.taken!=b.fall) parents[cursors[b.fall]++]=i;
+        if (b.fall!=absent && b.taken!=b.fall) put(i,b.fall);
+        if (b.taken!=absent) put(i,b.taken);
     }
+    for (auto it=switch_edges.rbegin();it!=switch_edges.rend();++it) put(it->first,it->second);
 }
 
 std::size_t FunctionCFG::storage_bytes() const {
@@ -411,33 +416,45 @@ std::vector<unsigned> FunctionCFG::acyclic_order(unsigned root) const {
 
 bool CFGOrder::prepare(const FunctionCFG &cfg,unsigned root,std::span<const std::uint8_t> exits) {
     const auto count=cfg.blocks.size();
-    if (root>=count || !offsets.empty() || (!exits.empty() && exits.size()!=count)) return false;
-    offsets.reserve(count+1);
-    edges.reserve(cfg.parents.size());
-    schedule.reserve(count);
-    offsets.push_back(0);
-    for (unsigned i=0;i<count;++i) {
-        if (exits.empty() || !exits[i]) cfg.successors(i,[&](unsigned dest) {edges.push_back(dest);});
-        offsets.push_back(static_cast<unsigned>(edges.size()));
-    }
-    in_loop.resize(count);
-    std::vector<ComponentMark> marks(count);
-    const auto next=[&](unsigned id,std::size_t &cursor,unsigned &dest) {
-        const auto out=successors(id);
-        if (cursor==out.size()) return NextEdge::Done;
-        dest=out[cursor++];
-        return NextEdge::Visit;
-    };
-    const auto close=[&](std::span<const unsigned> group,unsigned) {
-        if (group.size()>1 || std::ranges::find(successors(group[0]),group[0])!=successors(group[0]).end()) {
-            for (auto id:group) in_loop[id]=true;
-            cyclic=true;
-        }
+    if (root>=count || (!exits.empty() && exits.size()!=count)) return false;
+    return link(unsigned(count),cfg.parents.size(),[&](unsigned i,auto &out) {
+        if (exits.empty() || !exits[i]) cfg.successors(i,[&](unsigned dest) {out.push_back(dest);});
         return true;
-    };
-    visit_components(root,[&](unsigned id)->ComponentMark & {return marks[id];},next,close,&schedule);
+    }) && traverse(root);
+}
+
+bool CFGOrder::transpose(CFGOrder &reverse,bool newest_first) const {
+    if (offsets.size()<2 || !reverse.offsets.empty()) return false;
+    const auto n=unsigned(offsets.size()-1);
+    auto &ends=reverse.offsets;
+    ends.resize(n+1);
+    for (auto to:edges) {
+        if (to>=n) return false;
+        ++ends[to];
+    }
+    const auto put=predecessor_slots(ends,reverse.edges);
+    for (unsigned i=0;i<n;++i) {
+        const auto id=newest_first ? i : n-1-i;
+        for (auto to:successors(id)) put(id,to);
+    }
+    return true;
+}
+
+bool CFGOrder::regions(CFGOrder &reverse,std::optional<Dominators> &dominance) {
+    if (!schedule.empty() || !transpose(reverse)) return false;
+    const auto n=unsigned(offsets.size()-1);
+    schedule.reserve(n);
+    dominance.emplace(0,offsets,edges,[&](unsigned id,auto visit) {
+        for (auto p:reverse.successors(id)) visit(p);
+    },&schedule);
+    if (schedule.size()!=n) return false;
     std::reverse(schedule.begin(),schedule.end());
-    return schedule.size()==count;
+    return true;
+}
+
+void CFGOrder::latches(const Dominators &dom,unsigned head,std::vector<unsigned> &tails) const {
+    tails.clear();
+    for (auto p:successors(head)) if (dom.dominates(head,p)) tails.push_back(p);
 }
 
 bool CFGOrder::first_iteration(const FunctionCFG &cfg,std::vector<std::pair<U32,U32>> *removed) {

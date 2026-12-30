@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_function_cfg.hpp"
 #include <algorithm>
 #include <array>
 #include <memory_resource>
@@ -996,38 +997,30 @@ class Joins {
     // Form a natural loop by walking predecessors from a back edge to
     // its header. Every interior entry must come from this set. An extra
     // predecessor from an opaque statement, a call or the entry is fatal.
-    struct Arc { Index from,prev; };
-    bool ring(Index head,Index last,const std::vector<Index> &parents,
-              const std::vector<Arc> &arcs,std::vector<Index> &local,Index &fuel) {
+    bool ring(unsigned head,unsigned last,const CFGOrder &parents,std::vector<unsigned> &local,Index &fuel) {
         if (nodes[head].label==none) return false;
-        std::vector<Index> names{head,last};
-        local[head]=0;
-        local[last]=1;
+        std::vector<unsigned> names;
         struct Reset {
-            std::vector<Index> &map,&keys;
-            ~Reset() { for (auto i:keys) map[i]=none; }
+            std::vector<unsigned> &map,&keys;
+            ~Reset() { for (auto i:keys) map[i]=0; }
         } reset{local,names};
         Index length=0;
-        for (Index k=0;k<names.size();++k) {
-            const auto i=names[k];
+        const auto incoming=[&](unsigned i,unsigned row)->std::optional<std::span<const unsigned>> {
             const auto &n=nodes[i];
             const auto cost=n.lines.size()+1;
-            if (cost>=fuel) { fuel=0; return false; }
+            if (cost>=fuel) { fuel=0; return {}; }
             fuel-=cost;
             length+=cost;
-            if (n.interior || n.removed || names.size()>96 || length>512 || !room(n)) return false;
-            if (!k) continue;
-            unsigned incoming=0;
-            for (Index p=parents[i];p!=none;p=arcs[p].prev) {
-                const auto v=arcs[p].from;
-                ++incoming;
-                if (local[v]!=none) continue;
-                if (!v || names.size()>=96) return false;
-                local[v]=names.size();
-                names.push_back(v);
-            }
-            if (incoming!=n.entries) return false;
-        }
+            if (n.interior || n.removed || length>512 || !room(n)) return {};
+            if (!row) return std::span(&last,1);
+            const auto pred=parents.successors(i);
+            if (pred.size()!=n.entries) return {};
+            return pred;
+        };
+        const auto admit=[&](unsigned rank,unsigned) {
+            return names.size()<=96 && (rank==0 || names[rank]!=0);
+        };
+        if (!FunctionCFG::reaching(head,names,local,incoming,admit)) return false;
 
         // The only implicit exit must remain the fall-through after the
         // loop. Otherwise choose the most common exit. Keep secondary
@@ -1040,7 +1033,7 @@ class Joins {
             for (auto edge:{n.next,n.taken}) {
                 if (edge.to==none) continue;
                 if (edge.to==head) ++backs;
-                if (local[edge.to]!=none) continue;
+                if (local[edge.to]) continue;
                 if (edge.via==none) {
                     if (leave.to!=none && leave.to!=edge.to) return false;
                     leave=edge;
@@ -1071,7 +1064,7 @@ class Joins {
             nodes.push_back(std::move(copy));
         }
         auto internal=[&](Link edge) {
-            return edge.to!=none && edge.to!=head && local[edge.to]!=none;
+            return edge.to!=none && edge.to!=head && local[edge.to];
         };
         auto action=[&](Link edge,std::uint32_t ip) -> Line {
             if (edge.to==head) return literal(ip,0,"continue");
@@ -1106,7 +1099,7 @@ class Joins {
             }
             for (auto *edge:{&n.next,&n.taken}) {
                 if (edge->to==none) continue;
-                edge->to=base+local[edge->to];
+                edge->to=base+local[edge->to]-1;
                 ++nodes[edge->to].entries;
             }
         }
@@ -1154,39 +1147,25 @@ class Joins {
             if (!n.removed && (n.next.to<i || n.taken.to<i)) { backwards=true; break; }
         }
         if (!backwards) return false;
-        std::vector<Index> parents(nodes.size(),none),local(nodes.size(),none);
-        std::vector<Arc> arcs;
-        arcs.reserve(nodes.size()*2);
-        for (Index i=0;i<nodes.size();++i) {
+        if (nodes.size()>=UINT32_MAX) return false;
+        CFGOrder forward,parents;
+        const auto emit=[&](unsigned i,auto &out) {
             const auto &n=nodes[i];
-            if (n.removed) continue;
-            for (auto edge:{n.next,n.taken}) if (edge.to!=none) {
-                arcs.push_back({i,parents[edge.to]});
-                parents[edge.to]=arcs.size()-1;
-            }
-        }
-        // DFS is iterative so deeply branched inputs do not consume the
-        // process stack. Rebuild predecessor lists only after a reduction.
-        std::vector<unsigned char> seen(nodes.size());
-        std::vector<Index> path;
-        path.reserve(nodes.size());
-        for (Index i=0;i<nodes.size() && fuel;++i) {
-            if (nodes[i].removed || seen[i]) continue;
-            path.push_back(i);
-            while (!path.empty() && fuel) {
-                const auto v=path.back();
-                if (seen[v]==2) {
-                    seen[v]=3;
-                    path.pop_back();
-                    continue;
-                }
-                const auto next=seen[v]++ ? nodes[v].taken.to : nodes[v].next.to;
-                if (next==none || next==v || seen[next]==3) continue;
-                if (!seen[next]) path.push_back(next);
-                else if (ring(next,v,parents,arcs,local,fuel)) return true;
-            }
-        }
-        return false;
+            if (!n.removed) for (auto edge:{n.next,n.taken})
+                if (edge.to!=none) out.push_back(unsigned(edge.to));
+            return true;
+        };
+        if (!forward.link(unsigned(nodes.size()),nodes.size()*2,emit) ||
+            !forward.transpose(parents,true)) return false;
+        std::vector<unsigned> local(nodes.size());
+        bool reduced=false;
+        // The first reduction changes the projection. Rebuild it before
+        // considering another latch. Preserve the latest-predecessor tie.
+        forward.traverse(0,false,[&](unsigned head,unsigned tail) {
+            reduced=ring(head,tail,parents,local,fuel);
+            return !reduced && fuel;
+        });
+        return reduced;
     }
 
     bool chains(Index size) {
