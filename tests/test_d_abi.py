@@ -1619,6 +1619,63 @@ def helper_limits(exe, path):
         check(count, delay, "89c8 01d0 c3", True)
         check(count, delay, "89c8 01d0 c3", True, complete=True)
 
+
+def bounded_object(exe, path):
+    # Divergent ordinary paths exceed the two walks. Both already
+    # observed the field read and overwrites of all later GPRs.
+    # Reuse one target across positive and competing callers.
+    pre, unwind, post = FRAME
+    arm = B("85c0 7503 31c0 c3")
+    for i, copy in enumerate(("4889ca", "4989c8", "4989c9", "4989ca", "4989cb")):
+        arm += B("a9") + struct.pack("<I", 1 << i) + B("7403" + copy)
+    rest = "4531c0 4531c9 0f57c0 0f57c9 0f57d2 0f57db"
+    zero = "31d2" + rest
+    branch = "85ff 7501 90"
+    put = "4889d9"
+
+    def check(setup, tail, sites):
+        chunks = [B(setup) + arm + B("90")*260 + B(tail + "c3")]
+        jobs = []
+        entry = 0x1000 + ((len(chunks[0])+15) & ~15)
+        for writes, expected in sites:
+            head = pre + B(writes)
+            pc = entry + len(head)
+            chunks.append(head + direct(0xe8, pc, 0x1000) + B("83f801") + post)
+            jobs.append((f"explain call:rva:{pc:x} 1", expected))
+            entry += (len(chunks[-1])+15) & ~15
+        data, entries = program(chunks)
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        append_unwind(data, ["01000000"] + [unwind]*len(sites))
+        path.write_bytes(data)
+        for order in (jobs, jobs[::-1]):
+            queries = [q for q, expected in order]
+            rows = list(map(text, run(exe, path, queries + queries[:1], mode="--session-compact")))
+            assert rows[0] == rows[-1]
+            for row, (query, expected) in zip(rows, order):
+                assert ("sub_1000(" in row) == expected, (query, row, expected)
+
+    check("8b01" + zero, "31c0", (
+        (branch + put, True),
+        (branch + "89d9", False),
+        ("85ff 7503" + put, False),
+        (branch + "ba04000000" + put + "85d2", False),
+        ("85ff 7404 f30f10cb" + put, False),
+        ("85ff 7508 c7442420 04000000" + put, False),
+        (branch + "488d442420 c70004000000" + put, False),
+        ("85ff 740b 488d442420 c70004000000" + put, False),
+        ("85ff 740b 488d442418 c70004000000" + put, True),
+    ))
+    check("8b01 31d2 4989d2" + rest, "31c0", [(branch + put, True)])
+    # A path copies RDX before its first overwrite. Exchange the
+    # arms to check that one clean predecessor is insufficient.
+    for setup, tail in (("8b01 85c0 7503 4989d2 4531d2" + zero, "31c0"),
+                        ("8b01 85c0 7403 4989d2 4531d2" + zero, "31c0"),
+                        ("89c8" + zero, "31c0"),
+                        ("8b01" + zero, "03442428"),
+                        ("8b01 88c2" + rest, "01d0")):
+        check(setup, tail, [(branch + put, False)])
+
+
 def body_cache_orders(exe, path):
     # The same helper is reached as a nested transfer and as a direct
     # entry. A shorter credit still owes the entire prefix. Displace
@@ -2227,6 +2284,7 @@ def win64(exe, path):
     residual_flags(exe, path)
     body_cache_orders(exe, path)
     helper_limits(exe, path)
+    bounded_object(exe, path)
     image_receivers(exe, path)
     receiver_relays(exe, path)
     helper_frontier(exe, path)

@@ -6687,8 +6687,23 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             piece && piece->entry_end==piece->end && n==extent && extent<=InputTransfer::retry_limit &&
             image.readonly_section(target,extent,true);
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
-        const auto more=extended->run();
+        auto more=extended->run();
         if (more.inputs.stack_conflict) return more;
+        // A work cutoff cannot close a prototype. Keep a single object
+        // read available to an independently checked caller if both
+        // walks agree and the other GPRs die before use on every path.
+        if (finish_prefix && whole && !possible_handler && piece && piece->win64_unwind &&
+            piece->entry_end==piece->end && result.inputs.count==1) {
+            constexpr auto first=1u<<InputTransfer::win[0];
+            constexpr WinCallTrial single{.bits={64},.site_only=true};
+            const auto observed=[&](const InputTransfer &walk,const CallInputs &inputs) {
+                return inputs.bounded_body && inputs.resolved && inputs.count==1 && inputs.bits[0]==64 &&
+                    !inputs.trial && !walk.budget.cycles && !walk.self_call && !walk.tail_transfer &&
+                    !walk.unknown_jump && (walk.prior_contents&first) && walk.physical_candidate()==single;
+            };
+            if (observed(probe,result.inputs) && observed(*extended,more.inputs) &&
+                !(probe.initial_args&~(first|extended->killed_before_read(0)))) more.inputs.trial=single;
+        }
         if (piece && piece->win64_unwind && piece->entry_end==piece->end && !result.inputs.resolved &&
             !result.inputs.trial && !result.inputs.encoded && !result.inputs.caller_trial)
             extended->revise_context(budget,!extra.cycles);

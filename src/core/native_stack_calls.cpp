@@ -4319,8 +4319,21 @@ bool WinStackCalls::bind_registers(const Image &image,const FunctionCode &code,U
 bool WinStackCalls::extra(const Image &image,const FunctionCode &code,U32 entry,const CallWindow *window,
                           U32 pc,const CallInputs &layout) {
     const auto use=proposal(layout);
-    if (!use || !use.count || use.count>slots || (code.windowed && !window)) return false;
+    const bool single=layout.bounded_body && layout.resolved && layout.trial.site_only && !layout.stack[0];
+    if (single) {
+        if (code.windowed || layout.count!=1 || layout.bits[0]!=64 || layout.vectors) return true;
+    } else if (!use || !use.count || use.count>slots || (code.windowed && !window)) return false;
     if (!index) index=std::make_unique<Index>(image,code,window,entry);
+    if (single) {
+        // A bounded object read needs a complete caller submission.
+        // Keep indirect stores and competing setters on any arm.
+        const auto &sites=index->snapshot->sites;
+        const auto at=sites.find(pc);
+        if (at==sites.end()) return true;
+        const auto &s=at->second;
+        return s.stack || s.partial_stack || s.unknown || s.frame_unknown ||
+            s.assigned!=1 || !s.whole_group(1) || s.fresh[0]!=64 || s.written[0]!=64;
+    }
     const auto it=index->snapshot->submissions.find(pc);
     if (it==index->snapshot->submissions.end()) return false;
     const auto &s=it->second;

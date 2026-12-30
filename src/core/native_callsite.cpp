@@ -2941,6 +2941,8 @@ public:
         if (other_preparation(call,candidate,regs,work,padded,!code.windowed,&evidence,&trial,&conflict)) return false;
         candidate.alternatives=false;
         if (trial.site_only && conflict.bit_copy) return false;
+        if (trial.site_only && out.bounded_body && out.resolved && !out.stack[0] &&
+            stack_calls.extra(image,code,entry,window,call->first,out)) return false;
         // A local read does not dispose of a live argument. The callee
         // can exclude the next register itself, or distinct caller
         // frames must corroborate the same shorter layout.
