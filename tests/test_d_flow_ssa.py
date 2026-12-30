@@ -460,6 +460,99 @@ def joined_caller_fields(exe, path):
         assert "assumes local array bounds" not in answer["scope"], answer
 
 
+def carried_limits(exe, path):
+    from test_native_call_inputs import add_crt_import, append_unwind
+    from test_sys_core_dataflow import program
+
+    def case(prior, valid, *, mask="83e703", before="", after="", count="4189f8", dest=0x35,
+             import_name="", delay=False, loop="", restore=False, twin=False, fixed=False):
+        # Before passing EDI in R8D, cross a real CALL and a join. The
+        # second helper writes R8D bytes or repeats a fixed dword store.
+        start = bytes.fromhex("53 57 4883ec38 " + mask + before)
+        middle = bytes.fromhex(after + " 85f6 7401 90 488d5424" + f"{dest:02x} " + count + " bb17000000")
+        invoke = bytes.fromhex("e800000000")
+        caller = start + invoke + middle + invoke
+        use = len(caller)
+        if loop:
+            caller += bytes.fromhex("85f6 75") + struct.pack("b", -len(middle)-9)
+        caller += bytes.fromhex("4889d8 4883c438 5f 5b c3")
+        stores = "c70200000000 ffc0 83f803 72f3" if fixed else "4439c0 7308 c6040200 ffc0 ebf3"
+        helper = bytes.fromhex(("57 " if restore else "") + "53 31db 31c0 " + stores
+                               + loop + " 5b " + ("5f " if restore else "") + "c3")
+        prev = bytes.fromhex(prior)
+        bodies = [caller, prev, helper, bytes.fromhex("ff2500000000")]
+        unwind = ["01060300 0662 0270 0130 0000", "01010100 01700000" if prev[0] == 0x57 else "01000000",
+                  "01020200 0230 0170" if restore else "01010100 01300000", "01000000"]
+        if twin:
+            other = bytearray(caller)
+            other[len(start)-1] = 0xf8 if valid else 0x30
+            bodies.append(other)
+            unwind.append(unwind[0])
+        data, (a, b, c, thunk, *others) = program(bodies)
+        for entry in [a, *others]:
+            for end, target in ((entry+len(start)+5, b), (entry+use, c)):
+                struct.pack_into("<i", data, 0x200 + end-0x1004, target-end)
+        append_unwind(data, unwind)
+        if import_name:
+            jump = b + prev.index(bytes.fromhex("0f85"))
+            struct.pack_into("<i", data, 0x200 + jump-0x1000+2, thunk-jump-6)
+            struct.pack_into("<i", data, 0x200 + thunk-0x1000+2, 0x2160-thunk-6)
+            add_crt_import(data, "msvcrt.dll", import_name, delayed=delay)
+        path.write_bytes(data)
+        query = f"origin {a+use:x},rbx 128 0 {a:x}"
+        other = f"origin {others[0]+use:x},rbx" if twin else f"function-asm {b:x}"
+        cold, view, alternate, warm = session(exe, path, query, "explain 1000 128", other, query)
+        if twin:
+            assert ("mov ebx, 0x17" in text(alternate)) != valid, (cold, alternate)
+        if twin or import_name:
+            # The first callee has two distinct roles in one session.
+            # Only the count witness may use a checked imported tail.
+            public = f"origin {a+len(start)+5:x},rdi 128 0 {a:x}"
+            seen, first = session(exe, path, public, query)
+            second, later = session(exe, path, query, public)
+            assert seen == later and first == second == cold, (seen, later, first, second)
+            assert ("assumes Win64 callee-save" in seen["scope"]) == bool(import_name), seen
+        assert cold == warm and ("mov ebx, 0x17" in text(cold)) == valid, (prior, cold, valid)
+        assert "rax=rbx" in "\n".join(text(view)), view
+        if valid:
+            assert "assumes Win64 callee-save" in cold["scope"] and "unresolved" not in cold["scope"], cold
+        else:
+            assert any(row["rva"] == a+use-5 for row in cold["lines"]), cold
+
+    case("c3", True)
+    case("c3", False, dest=0x36)
+    # An unused argument crosses a CALL after a long dependence chain.
+    # Solving that chain first would exhaust the ordinary slot proof.
+    # The byte at +0x38 belongs to saved RDI in the caller.
+    for dest in (0x34, 0x35):
+        case("c3", dest == 0x34, dest=dest, mask="01f7"*512, fixed=True)
+    case("c3", False, mask="85f6 7405 83e703 eb04 4080e703")
+    case("c3", False, after="85ff74034889cc")
+    case("c3", False, count="4189f8 4183c002")
+    case("85c9 7402 31ff c3", False)
+    case("40b704 c3", False)
+    case("c20800", False)
+    case("57 31ff 5f c3", True)
+    case("57 31ff 893c24 5f c3", False)
+    # S-16 is the previous helper's saved RDI. A one-byte overlap
+    # kills the identity, as does any unknown write through RCX.
+    for pointer, safe in (("488d4c2430", True), ("488d4c24f0", False), ("488d4c24ed", False), ("", False)):
+        case("57 31ff c70106000000 5f c3", safe, before=pointer)
+    # An untouched register is insufficient when the first helper
+    # writes its return address. Reuse the same body in both orders.
+    for target, valid in (("f8", False), ("30", True)):
+        case("c70106000000 c3", valid, before="488d4c24" + target, twin=True)
+    for saved in (True, False):
+        case("c3", saved, loop="bf07000000", restore=saved)
+    # A conditional tail needs an ordinary import binding. Its own
+    # outgoing edge must preserve RDI even when the local RET does.
+    tail = "85d2 0f8500000000"
+    case(tail + " c3", True, import_name="sqrt")
+    case(tail + " c3", False, import_name="sqrt", delay=True)
+    case(tail + " c3", False, import_name="_setjmp")
+    case("4889f8 31ff " + tail + " 4889c7 c3", False, import_name="sqrt")
+
+
 def stacked_limit(exe, path):
     # The fifth argument is compared in-place. A loop may narrow the
     # index only while the exact four bytes survive every iteration.
@@ -1325,6 +1418,7 @@ if __name__ == "__main__":
         caller_save_bounds(Path(sys.argv[1]).resolve(), Path(temp) / "caller-save.dll")
         caller_array_domains(Path(sys.argv[1]).resolve(), Path(temp) / "caller-array.dll")
         pointer_callers(Path(sys.argv[1]).resolve(), Path(temp) / "caller-frame.dll")
+        carried_limits(Path(sys.argv[1]).resolve(), Path(temp) / "carried-limit.dll")
         stacked_limit(Path(sys.argv[1]).resolve(), Path(temp) / "stacked-limit.dll")
         joined_caller_fields(Path(sys.argv[1]).resolve(), Path(temp) / "caller-fields.dll")
         counted_fields(Path(sys.argv[1]).resolve(), Path(temp) / "counted.dll")

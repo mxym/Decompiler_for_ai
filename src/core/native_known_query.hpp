@@ -1,6 +1,7 @@
 #pragma once
 #include "native_known_facts.hpp"
 #include <array>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -52,8 +53,12 @@ struct IntegerDemand {
 };
 // Demands from the same caller share equations and a single allowance.
 // No result is published if any part of the solve is incomplete.
+// A caller-specific preservation witness is borrowed only by this solve.
+// Its nested proofs debit the same allowance. With no witness a CALL
+// always ends the reaching definition.
+using IntegerPreservation=std::function<bool(unsigned,unsigned,const ZydisDecodedInstruction &)>;
 bool entered_registers(const Image &image,const FunctionCFG &cfg,std::span<IntegerDemand> demands,
-                       const IntegerInputs &actual,unsigned &remaining);
+                       const IntegerInputs &actual,unsigned &remaining,const IntegerPreservation &preserves={});
 IntegerProof entered_register(const Image &image,const FunctionCFG &cfg,unsigned position,
                               unsigned reg,const IntegerInputs &actual,unsigned &remaining);
 

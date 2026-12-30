@@ -177,6 +177,7 @@ struct Program {
 struct IntegerQuery : Program {
     IntegerScope scope;
     unsigned &work;
+    const IntegerPreservation *preserves=nullptr;
     unsigned guards=2048;
     bool bounded=false,unchanged_entry=false;
     bool intervals=actual && std::ranges::any_of(actual->loads,[](const auto &n){return n.value!=n.last;});
@@ -492,6 +493,7 @@ struct IntegerQuery : Program {
             if (!instruction) return Step::Barrier;
             const auto &ins=*instruction.ins;
             if (item.flow==Flow::Jump || item.flow==Flow::Conditional) return transfer_edge(item,ins);
+            if (item.flow==Flow::Call && preserves && (*preserves)(pos,reg,ins)) return Step::Pass;
             if (fixed_width::literal_barrier(ins,image.pe.subsystem)) return Step::Barrier;
             const auto access=instruction.gpr(reg);
             if (address && (named(pos) || !visible_data(ins) || (instruction.gprs().written&(1u<<4))))
@@ -674,12 +676,12 @@ struct IntegerQuery : Program {
 } // namespace
 
 bool entered_registers(const Image &image,const FunctionCFG &cfg,std::span<IntegerDemand> demands,
-                       const IntegerInputs &actual,unsigned &remaining) {
+                       const IntegerInputs &actual,unsigned &remaining,const IntegerPreservation &preserves) {
     if (demands.empty() || !remaining) return false;
     for (const auto &d:demands)
         if (d.position>=cfg.instructions.size() || d.reg>=16 || d.reg==4) return false;
     const Program program{image,cfg,cfg.instructions.front().ip,nullptr,nullptr,&actual};
-    IntegerQuery query{program,IntegerScope::Index,remaining};
+    IntegerQuery query{program,IntegerScope::Index,remaining,preserves ? &preserves : nullptr};
     return !query.solve(demands.front().position,demands.front().reg,demands).bounded;
 }
 

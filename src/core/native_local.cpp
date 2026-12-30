@@ -481,6 +481,7 @@ struct CallSite {
     const FunctionCFG *numbers=nullptr;
     bool project=false;
     bool show_candidates=false,possible_save=false;
+    const IntegerPreservation *prior_counts=nullptr;
     const FunctionCode *leaf() const {
         return selected ? &selected->code : projection.code();
     }
@@ -1378,7 +1379,7 @@ struct CallerWrites {
     struct Seed {StackValue value; std::uint32_t at=UINT32_MAX; bool supplied=false,alias=false;};
     std::array<Seed,16> seeds{};
     unsigned untouched=0;
-    std::uint32_t first=0,last=0;
+    std::uint32_t first=0,anchor=0,last=0;
     void prepare(Input &input,ZydisRegister reg,std::uint32_t ip,std::int64_t sp) {
         const auto id=gpr_number(reg);
         if (!site.source || !unwind || id<0 || id==4 || id==5) return;
@@ -1466,36 +1467,46 @@ struct CallerWrites {
         return flags.size() && !flags.bounded() && !flags.sources().unresolved &&
                abi_at(image,start).id==win64_abi.id;
     }
+    // Unwind identifies a physical prefix. Every route to the use
+    // must keep its SP (and, for a biased frame, its frame register).
+    bool intact_frame(unsigned before,std::uint32_t start,std::uint32_t anchor,std::uint32_t end,bool based) {
+        const auto &cfg=*site.source;
+        const auto body=cfg.index_at(anchor);
+        if (!body || body==FunctionCFG::absent || cfg.owner[body-1]!=0 ||
+            cfg.instructions.front().ip!=start || cfg.has_extra_entry(start) || !cfg.predecessors(0).empty())
+            return false;
+        using Step=BraunSSA::Step;
+        auto &work=site.projection.work;
+        const BraunSSA ssa(cfg,start,before,work.remaining,[&](unsigned i) {
+            if (i==body-1) return Step::Write;
+            const auto &line=cfg.instructions[i];
+            if (i<body || line.ip>=end || line.interrupt || line.no_return) return Step::Barrier;
+            const auto op=cfg.micro_ir().read(image,line.ip,line.length);
+            if (!op || micro::opaque(*op.ins)) return Step::Barrier;
+            if (line.flow!=Flow::Call) {
+                const auto &block=cfg.blocks[cfg.owner[i]];
+                if (!based && i==block.last && block.exit==FunctionCFG::Exit::Unresolved) return Step::Barrier;
+                return op.gprs().written&(based ? 0x30 : 0x10) ? Step::Barrier : Step::Pass;
+            }
+            if (call_to_next(*op.ins) || abi_at(image,line.ip).id!=AbiId::Win64) return Step::Barrier;
+            if (!based) return second_return(image,line.ip,*op.ins) ? Step::Barrier : Step::Pass;
+            const auto kept=preservation(decoder,image,line.ip,*op.ins,ZYDIS_REGISTER_RBP,
+                                         true,nullptr,0,nullptr,nullptr,&work);
+            return kept==CallEffect::Unproved ? Step::Barrier : Step::Pass;
+        });
+        return !ssa.bounded() && ssa.size() && ssa[ssa.root()].kind==BraunSSA::Kind::Write;
+    }
     std::optional<Image::StackAllocation> biased_frame(unsigned &bias) {
         const auto row=image.runtime_piece(site.ip);
         if (!row || !row->win64_unwind || row->handler || row->begin!=row->entry ||
             row->end!=row->entry_end || abi_at(image,row->entry).id!=AbiId::Win64) return {};
         const auto &cfg=*site.source;
         const auto before=cfg.index_at(site.caller.empty() ? site.ip : site.caller.front());
-        if (before==FunctionCFG::absent || cfg.instructions.front().ip!=row->entry ||
-            cfg.has_extra_entry(row->entry) || !cfg.predecessors(0).empty()) return {};
+        if (before==FunctionCFG::absent) return {};
         const auto fp=checked_pointer_frame(image,row->begin,row->end,nullptr,FrameAnchor::AnyVerified);
         if (!fp || fp->probe_call || fp->body>cfg.instructions[before].ip ||
-            !site.projection.work.spend(fp->body-row->begin)) return {};
-        const auto body=cfg.index_at(fp->body);
-        if (!body || body==FunctionCFG::absent || cfg.owner[body-1]!=0) return {};
-        // Every path to the visible suffix retains both coordinates.
-        // Unwind evidence does not authorize a dynamic allocation.
-        using Step=BraunSSA::Step;
-        auto &work=site.projection.work;
-        const BraunSSA ssa(cfg,row->entry,before,work.remaining,[&](unsigned i) {
-            if (i==body-1) return Step::Write;
-            const auto &line=cfg.instructions[i];
-            if (i<body || line.ip>=row->end || line.interrupt || line.no_return) return Step::Barrier;
-            const auto op=cfg.micro_ir().read(image,line.ip,line.length);
-            if (!op || micro::opaque(*op.ins)) return Step::Barrier;
-            if (line.flow!=Flow::Call) return op.gprs().written&0x30 ? Step::Barrier : Step::Pass;
-            if (call_to_next(*op.ins) || abi_at(image,line.ip).id!=AbiId::Win64) return Step::Barrier;
-            const auto kept=preservation(decoder,image,line.ip,*op.ins,ZYDIS_REGISTER_RBP,
-                                         true,nullptr,0,nullptr,nullptr,&work);
-            return kept==CallEffect::Unproved ? Step::Barrier : Step::Pass;
-        });
-        if (ssa.bounded() || !ssa.size() || ssa[ssa.root()].kind!=BraunSSA::Kind::Write) return {};
+            !site.projection.work.spend(fp->body-row->begin) ||
+            !intact_frame(before,row->entry,fp->body,row->end,true)) return {};
         bias=fp->bias;
         return Image::StackAllocation{row->begin,fp->body,row->end,fp->bytes,0,fp->first_save,0,8*fp->count};
     }
@@ -1663,6 +1674,9 @@ struct CallerWrites {
         }
         if (!known) site.needs_caller_path=!site.reaches_entry;
         if (allocation) {
+            first=allocation->begin;
+            anchor=allocation->body;
+            last=allocation->end;
             ceiling=allocation->stack_pointer()+allocation->outgoing();
             saved_home=allocation->saved_home;
             if (!known) {
@@ -1676,8 +1690,6 @@ struct CallerWrites {
                     initial.note_stack();
                 }
                 unwind=true;
-                first=allocation->begin;
-                last=allocation->end;
                 bool in_body=false;
                 for (auto ip:prefix) {
                     if (ip<allocation->begin || ip>=allocation->end) return false;
@@ -1953,6 +1965,7 @@ struct CallerWrites {
     }
     bool finish() {
         if (tentative && (!prepared || bounds || !site.projection.work.remaining)) return false;
+        if (site.prior_counts && (!prepared || assumed || bounds || !site.projection.work.remaining)) return false;
         site.assumes_frame|=initial.state.frame.assumes_call_frame;
         site.unwind_frame|=unwind;
         site.assumes_bounds|=bounds;
@@ -2586,6 +2599,90 @@ struct CallerWrites {
         if (count==1 && !cfg.may_repeat) return transfer(0,initial);
         return abi_inputs(cfg,0,count,initial,site.projection.work.remaining,transfer);
     }
+    // Copies can cross calls in a loop. Propose nonvolatile identities,
+    // then close each encountered (call,register) against its own frame.
+    // Nested demands append to the same finite worklist. The ordinary
+    // CALL barrier applies to the whole solve if any obligation fails.
+    bool caller_values(const FunctionCFG &caller,std::span<IntegerDemand> demands) {
+        auto &work=site.projection.work;
+        using Need=std::pair<unsigned,unsigned>;
+        std::vector<Need> pending;
+        std::set<Need> seen;
+        const IntegerPreservation keep=[&](unsigned pos,unsigned reg,const ZydisDecodedInstruction &ins) {
+            const auto &line=caller.instructions[pos];
+            if (!(win64_abi.preserved_gpr()&(1u<<reg)) || line.interrupt || line.no_return ||
+                line.ip<anchor || line.ip>=last || call_to_next(ins) || abi_at(image,line.ip).id!=AbiId::Win64)
+                return false;
+            if (seen.emplace(pos,reg).second) pending.emplace_back(pos,reg);
+            return true;
+        };
+        if (!entered_registers(image,caller,demands,{},work.remaining,keep)) return false;
+        if (pending.empty() || std::ranges::none_of(demands,[](const auto &d) {
+            return d.value.hi<=UINT32_MAX && d.value.domain().count>0;
+        }) || !intact_frame(demands.front().position,first,anchor,last,false)) return false;
+        bool frame=false,unwound=false;
+        if (!abi_work(pending,[&](Need need) {
+            const auto [pos,reg]=need;
+            const auto &line=caller.instructions[pos];
+            const auto begin=caller.blocks[caller.owner[pos]].first;
+            if (!work.spend(pos-begin+1)) return false;
+            const auto op=caller.micro_ir().read(image,line.ip,line.length);
+            if (!op || !image.loader_unchanged(line.ip,line.length)) return false;
+            std::vector<std::uint32_t> prefix;
+            for (auto i=begin;i<pos;++i) {
+                const auto &step=caller.instructions[i];
+                if (step.flow==Flow::Call) prefix.clear();
+                else prefix.push_back(step.ip);
+            }
+            CallSite previous{prefix,line.ip,prefix.size()==pos};
+            previous.numbers=&caller;
+            previous.prior_counts=&keep;
+            previous.projection.work=work;
+            bool balanced=false;
+            const auto root=static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+reg);
+            const auto proof=preservation(decoder,image,line.ip,*op.ins,root,true,&previous,0,nullptr,&balanced,
+                                          &previous.projection.work);
+            work=previous.projection.work;
+            frame|=previous.assumes_frame;
+            unwound|=previous.unwind_frame;
+            return balanced && proof!=CallEffect::Unproved;
+        })) return false;
+        site.assumes_frame|=frame;
+        site.unwind_frame|=unwound;
+        return true;
+    }
+    bool substitute(const FunctionCFG &cfg,bool allow_unknown,bool choices,
+                    std::span<const IntegerDemand> incoming) {
+        auto &work=site.projection.work;
+        const auto assign=[&](CallerWrites &trial,unsigned reg,std::uint32_t n) {
+            trial.actual.known|=1u<<reg;
+            trial.actual.values[reg]=n;
+            if (choices) trial.initial.state.regs.values[reg]={StackValue::Number,n,n};
+        };
+        for (const auto &arg:incoming) if (arg.value.full()) {
+            if (arg.value.value<=UINT32_MAX) assign(*this,arg.reg,std::uint32_t(arg.value.value));
+            else if (tentative) return false;
+        }
+        if (choices) for (const auto &arg:incoming) {
+            if (arg.value.full() || arg.value.hi>UINT32_MAX) continue;
+            const auto set=arg.value.domain();
+            if (set.count<=0 || set.items[set.size()-1]>UINT32_MAX) continue;
+            // Split one exhaustive scalar domain. Each projection
+            // starts with fresh aliases and phis but shares the
+            // remaining site budget. Never mix alternatives.
+            for (unsigned i=0;i<set.size();++i) {
+                if (!work.spend(1+initial.weight()+unsigned(arguments.entries().size()))) return false;
+                auto trial=std::make_unique<CallerWrites>(*this);
+                assign(*trial,arg.reg,std::uint32_t(set.items[i]));
+                if (!trial->project(cfg,allow_unknown)) return false;
+                assumed|=trial->assumed;
+                bounds|=trial->bounds;
+                initial.state.frame.assumes_call_frame|=trial->initial.state.frame.assumes_call_frame;
+            }
+            return true;
+        }
+        return project(cfg,allow_unknown);
+    }
     bool graph(const FunctionCFG &cfg,bool allow_unknown,bool qualified) {
         if (!start(allow_unknown)) return false;
         if (protected_slot) protected_slot->address+=entry;
@@ -2599,7 +2696,7 @@ struct CallerWrites {
             actual.values[id]=static_cast<std::uint32_t>(v.low);
         }
         if (!cfg.blocks.empty() && cfg.predecessors(0).empty()) prologue=cfg.blocks[0].last+1;
-        const bool choices=site.numbers && prepared && protected_slot && checked_indexed.empty() &&
+        const bool choices=site.numbers && prepared && (protected_slot || site.prior_counts) && checked_indexed.empty() &&
             cfg.may_repeat && std::ranges::any_of(abi.gprs,[&](auto id) {
                 return initial.state.regs.values[id].kind==StackValue::Offset;
             });
@@ -2612,35 +2709,35 @@ struct CallerWrites {
             std::vector<IntegerDemand> incoming;
             for (const auto id:abi.gprs)
                 if (!((initial.aliases|actual.known)&(1u<<id))) incoming.push_back({call,id});
-            if (!incoming.empty() && !entered_registers(image,caller,incoming,{},work.remaining))
+            bool blocked=false;
+            IntegerPreservation barrier;
+            if (choices && caller_bounds && !tentative && site.source==&caller &&
+                caller.partition_valid && anchor && abi.id==AbiId::Win64) {
+                barrier=[&](unsigned,unsigned reg,const ZydisDecodedInstruction &) {
+                    blocked|=(win64_abi.preserved_gpr()&(1u<<reg))!=0;
+                    return false;
+                };
+            }
+            if (!incoming.empty() && !entered_registers(image,caller,incoming,{},work.remaining,
+                                                       site.prior_counts ? *site.prior_counts : barrier)) return false;
+            if (!blocked) return substitute(cfg,allow_unknown,choices,incoming) && finish();
+            // First ask whether the ordinary CALL barrier already proves
+            // the stores safe. A register crossing a call can be unrelated
+            // to every address. Only an unresolved alias or a dependence
+            // on runtime bounds can prompt a count proof, never a known
+            // overlap. Both projections debit the same allowance.
+            if (!work.spend(1+initial.weight()+unsigned(arguments.entries().size()))) return false;
+            auto ordinary=std::make_unique<CallerWrites>(*this);
+            const bool ok=ordinary->substitute(cfg,allow_unknown,choices,incoming);
+            if ((ok ? ordinary->bounds : ordinary->unresolved) && caller_values(caller,incoming))
+                return substitute(cfg,allow_unknown,choices,incoming) && finish();
+            if (!ok) {
+                unresolved=ordinary->unresolved;
                 return false;
-            const auto assign=[&](CallerWrites &trial,unsigned reg,std::uint32_t n) {
-                trial.actual.known|=1u<<reg;
-                trial.actual.values[reg]=n;
-                if (choices) trial.initial.state.regs.values[reg]={StackValue::Number,n,n};
-            };
-            for (const auto &arg:incoming) if (arg.value.full()) {
-                if (arg.value.value<=UINT32_MAX) assign(*this,arg.reg,std::uint32_t(arg.value.value));
-                else if (tentative) return false;
             }
-            if (choices) for (const auto &arg:incoming) {
-                if (arg.value.full() || arg.value.hi>UINT32_MAX) continue;
-                const auto set=arg.value.domain();
-                if (set.count<=0 || set.items[set.size()-1]>UINT32_MAX) continue;
-                // Split one exhaustive scalar domain. Each projection
-                // starts with fresh aliases and phis but shares the
-                // remaining site budget. Never mix alternatives.
-                for (unsigned i=0;i<set.size();++i) {
-                    if (!work.spend(1+initial.weight()+unsigned(arguments.entries().size()))) return false;
-                    auto trial=std::make_unique<CallerWrites>(*this);
-                    assign(*trial,arg.reg,std::uint32_t(set.items[i]));
-                    if (!trial->project(cfg,allow_unknown)) return false;
-                    assumed|=trial->assumed;
-                    bounds|=trial->bounds;
-                    initial.state.frame.assumes_call_frame|=trial->initial.state.frame.assumes_call_frame;
-                }
-                return finish();
-            }
+            if (!ordinary->finish()) return false;
+            actual=std::move(ordinary->actual);
+            return true;
         }
         return project(cfg,allow_unknown) && finish();
     }
@@ -5392,7 +5489,7 @@ struct SavedInput {
     unsigned bits=vector ? 128u : 64u;
     unsigned written=0;
     LaneWrites parts;
-    bool valid_parts=false,balanced=false;
+    bool valid_parts=false,balanced=false,import_tail=false,external_store=false;
     CallEffect result=CallEffect::Convention;
     struct Def {
         MemoryDef store;
@@ -5650,6 +5747,8 @@ struct SavedInput {
         if (row.store.source>=0 && row.store.bytes==bits/8)
             row.save=number(op.op[row.store.source]);
         observe_frame(index,op,input,row,vector ? micro.gprs().written : row.changed);
+        if (strict && expanded && row.store.bytes && (row.store.bytes<0 ||
+            write_region(row.store,old_sp,state.frame.sp,0,0,0)!=WriteRegion::Private)) external_store=true;
         if (row.store.bytes>0 && row.store.overlaps(0,AbiDescriptor::word)) {
             result=CallEffect::Unproved;
             if (!row.pointer) return false;
@@ -6086,13 +6185,21 @@ struct SavedInput {
         if (written&(1u<<wanted)) {
             InputSSA identities;
             for (const auto &b:graph->blocks) {
-                if (b.exit!=FunctionCFG::Exit::Stop) continue;
+                if (b.exit!=FunctionCFG::Exit::Stop && (!import_tail || b.taken!=FunctionCFG::absent ||
+                    (b.exit!=FunctionCFG::Exit::Tail && b.exit!=FunctionCFG::Exit::Unresolved))) continue;
                 if (identities.read({b.last,Bank::Register,wanted},*this,work.remaining)!=wanted+1) {
                     if (work.remaining)
                         result=vector ? parts.effect(lanes) : CallEffect::Unproved;
                     return;
                 }
             }
+        }
+        // A register can survive untouched while a supplied pointer
+        // destroys the return slot. A numerical premise needs both.
+        if (caller && caller->prior_counts && external_store && !conditional &&
+            !CallerWrites{decoder,image,*caller}.graph(*graph,true,false)) {
+            balanced=false;
+            return;
         }
         if (conditional) {
             // The sorted list is built from settled SSA inputs. A loop
@@ -6152,7 +6259,7 @@ struct SavedInput {
                     return;
             if (caller) caller->assumes_bounds|=assumes_bounds;
         }
-        result=conditional ? CallEffect::Convention : CallEffect::Preserved;
+        result=conditional || import_tail ? CallEffect::Convention : CallEffect::Preserved;
     }
 };
 
@@ -6365,6 +6472,21 @@ struct CallFootprint {
             }
             if (line.flow==Flow::Jump || line.flow==Flow::Conditional) {
                 if (!rel.is_relative || std::int64_t(ip)+line.length+rel.value.s!=line.target) return false;
+                if constexpr (saves) {
+                    // A verified imported sibling can only preserve an
+                    // explicit origin under the ordinary ABI assumption.
+                    if (query.caller && query.caller->prior_counts && !depth && b.taken==FunctionCFG::absent &&
+                        (b.exit==FunctionCFG::Exit::Tail || b.exit==FunctionCFG::Exit::Unresolved) &&
+                        (line.flow==Flow::Jump ? ins.mnemonic==ZYDIS_MNEMONIC_JMP :
+                         b.fall!=FunctionCFG::absent && cat==ZYDIS_CATEGORY_COND_BR && !predicate(ins.mnemonic).empty()) &&
+                        (line.target<body.start || line.target>=body.start+body.size) &&
+                        query.saved->work.spend(16) && abi_at(image,line.target).id==AbiId::Win64 &&
+                        !ordinary_import_thunk_name(image,line.target).empty() &&
+                        !NoReturnCalls(image).returns_twice(line.ip,line.target)) {
+                        returns=query.saved->import_tail=true;
+                        return true;
+                    }
+                }
                 if (line.flow==Flow::Conditional) {
                     if (cat!=ZYDIS_CATEGORY_COND_BR || !b.split() || predicate(ins.mnemonic).empty()) return false;
                 } else {
@@ -6674,7 +6796,9 @@ static CallEffect saved_effect(const Decoder &decoder,const Image &image,DirectB
     const unsigned initial=1+query.credit()+saved.work.remaining;
     unsigned work=initial;
     OriginCache::Data::Saved *cache=nullptr;
-    if (decoder.cache) {
+    // A prior count can borrow provisional witnesses from another
+    // site. Never look it up or publish it as a standalone effect.
+    if (decoder.cache && !(site && site->prior_counts)) {
         auto &owner=decoder.cache->saved;
         if (!owner) owner=std::make_unique<OriginCache::Data::Saved>();
         cache=owner.get();
@@ -6687,6 +6811,9 @@ static CallEffect saved_effect(const Decoder &decoder,const Image &image,DirectB
     }
     local_effects(decoder,image,body,query);
     if (budget && !budget->spend(cost+CalleeProjection::allowance-saved.work.remaining))
+        return CallEffect::Unproved;
+    if (site && site->prior_counts && (!saved.work.remaining || key.abi!=AbiId::Win64 || saved.variable_return ||
+        !image.readonly_section(body.start,body.size,true)))
         return CallEffect::Unproved;
     if (key.abi==AbiId::Unknown && saved.result==CallEffect::Convention)
         saved.result=CallEffect::Unproved;
