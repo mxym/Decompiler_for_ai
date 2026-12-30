@@ -429,149 +429,7 @@ struct VectorOrigins {
     }
 };
 
-// Retry an otherwise open indexed read with interval facts. An upper
-// bound is exclusive, zero means unknown. For an induction variable
-// keep a loop bound only while *every* incoming value fits it. Unequal
-// unbounded constants widen immediately, avoiding a pass per iteration.
-struct FrameIndex {
-    struct Window {
-        int index=-1;
-        U32 low=0,end=0;
-        bool operator==(const Window &) const=default;
-    } window;
-    struct Test {
-        int index=-1;
-        ZydisRegister compare=ZYDIS_REGISTER_NONE;
-        U32 offset=0,limit=0;
-        bool ready=false;
-        bool operator==(const Test &) const=default;
-    } test;
-    std::array<U32,16> upper{};
-    unsigned bounded=0,narrow=0;
-    bool operator==(const FrameIndex &) const=default;
-    void join(const FrameIndex &other) {
-        if (window!=other.window) window={};
-        if (test!=other.test) test={};
-        narrow&=other.narrow;
-        for (unsigned i=0;i<upper.size();++i) {
-            const auto bit=1u<<i;
-            auto &a=upper[i];
-            const auto b=other.upper[i];
-            if (a==b) {
-                bounded|=other.bounded&bit;
-                continue;
-            }
-            if (a && b && ((a>b ? bounded : other.bounded)&bit)) {
-                a=std::max(a,b);
-                bounded|=bit;
-            } else {
-                a=0;
-                bounded&=~bit;
-            }
-        }
-    }
-    void kill(unsigned id) {
-        bounded&=~(1u<<id);
-        narrow&=~(1u<<id);
-        upper[id]=0;
-        if (window.index==int(id)) window={};
-    }
-    void call(bool fixed) {
-        if (!fixed) {*this={};return;}
-        test={};
-        for (auto bits=7u|(15u<<8);bits;bits&=bits-1) kill(std::countr_zero(bits));
-    }
-    void step(const Ins &ins,const Operand *v) {
-        const auto prior=test;
-        test={};
-        const auto n=ins.operand_count_visible;
-        const auto id=n && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(v[0].reg.value) : -1;
-        const auto m=ins.mnemonic;
-        if (m==ZYDIS_MNEMONIC_CMP && n==2 && id>=0 && v[0].size>=32 &&
-            v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].imm.value.u<UINT32_MAX) {
-            const auto limit=static_cast<U32>(v[1].imm.value.u);
-            if (prior.index>=0 && !prior.ready && v[0].reg.value==prior.compare)
-                test={prior.index,prior.compare,prior.offset,limit,true};
-            else if (v[0].size==64 || (narrow&(1u<<id)))
-                test={id,v[0].reg.value,0,limit,true};
-            return;
-        }
-        U32 next=0;
-        // SETcc replaces only its low byte. It bounds the whole
-        // index if all higher bits are already known to be zero.
-        const bool flag=id>=0 && ins.meta.category==ZYDIS_CATEGORY_SETCC && n==1 &&
-            v[0].size==8 && !fixed_width::byte_shift(v[0].reg.value) &&
-            upper[id] && upper[id]<=256 && v[0].actions==ZYDIS_OPERAND_ACTION_WRITE;
-        if (flag) next=2;
-        if (id>=0 && v[0].size>=32 && (v[0].actions&ZYDIS_OPERAND_ACTION_WRITE)) {
-            const auto value=direct_gpr_literal(ins,v);
-            if (value && *value<UINT32_MAX) next=static_cast<U32>(*value)+1;
-            else if (m==ZYDIS_MNEMONIC_MOV && n==2 && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                if (const auto from=gpr_number(v[1].reg.value);from>=0) next=upper[from];
-            } else if (m==ZYDIS_MNEMONIC_INC && upper[id] && upper[id]<UINT32_MAX)
-                next=upper[id]+1;
-            else if (m==ZYDIS_MNEMONIC_ADD && n==2 && upper[id] &&
-                     v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].imm.value.u<=UINT32_MAX-upper[id])
-                next=upper[id]+static_cast<U32>(v[1].imm.value.u);
-            else if (m==ZYDIS_MNEMONIC_LEA && n==2 && ins.address_width==64 &&
-                     v[1].type==ZYDIS_OPERAND_TYPE_MEMORY && v[1].mem.index==ZYDIS_REGISTER_NONE &&
-                     v[1].mem.disp.value<0 && v[1].mem.disp.value>=-span) {
-                // LEA eax,[rbx-K] / CMP eax,N / JA out. A 32-bit
-                // comparison alone says nothing about RBX's high half.
-                const auto base=gpr_number(v[1].mem.base);
-                if (base>=0 && base!=id && (v[0].size==64 || (narrow&(1u<<base))))
-                    test={base,v[0].reg.value,static_cast<U32>(-v[1].mem.disp.value)};
-            }
-        }
-        for (unsigned i=0;i<ins.operand_count;++i) {
-            if (v[i].type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            const auto to=gpr_number(v[i].reg.value);
-            if (to<0) continue;
-            kill(to);
-            if (!i && (v[0].actions&ZYDIS_OPERAND_ACTION_WRITE)) {
-                upper[to]=next;
-                if (v[0].size==32 || next) narrow|=1u<<to;
-                if (flag) {
-                    bounded|=1u<<to;
-                    window={to,0,next};
-                }
-            }
-        }
-    }
-    void edge(ZydisMnemonic jump,bool taken) {
-        const auto t=test;
-        test={};
-        if (!t.ready) return;
-        const auto id=t.index;
-        const bool below=taken ? jump==ZYDIS_MNEMONIC_JB : jump==ZYDIS_MNEMONIC_JNB;
-        const bool inclusive=taken ? jump==ZYDIS_MNEMONIC_JBE : jump==ZYDIS_MNEMONIC_JNBE;
-        const bool unequal=taken ? jump==ZYDIS_MNEMONIC_JNZ : jump==ZYDIS_MNEMONIC_JZ;
-        // CMP index,N / JNE can close an induction only when the
-        // incoming value is already known not to exceed N.
-        if (!below && !inclusive && !(unequal && !t.offset && upper[id] && upper[id]-1<=t.limit)) return;
-        const auto end=std::uint64_t(t.offset)+t.limit+unsigned(inclusive);
-        if (end<=t.offset || end>UINT32_MAX) return;
-        window={id,t.offset,static_cast<U32>(end)};
-        narrow|=1u<<id;
-        bounded|=1u<<id;
-        upper[id]=window.end;
-    }
-    bool local(const Ins &ins,const Operand &v,int base,int sp) const {
-        const auto &m=v.mem;
-        if (window.index<0 || sp==unknown || sp==none || base==unknown || base==none ||
-            ins.address_width!=64 || gpr_number(m.index)!=window.index ||
-            !m.scale || m.scale>8 || !v.size || v.size>64 || v.size%8 ||
-            m.disp.value < -span || m.disp.value>span ||
-            (v.actions!=ZYDIS_OPERAND_ACTION_READ && v.actions!=ZYDIS_OPERAND_ACTION_WRITE) ||
-            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
-        const auto start=std::int64_t(base)+m.disp.value;
-        return start+std::int64_t(window.low)*m.scale>=sp &&
-               start+std::int64_t(window.end-1)*m.scale+v.size/8<=0;
-    }
-};
-
 struct Entry {
-    std::optional<FrameIndex> indices;
     std::optional<U32> repetitions;
     bool clear_direction=true;
     EntryReads::Live live;
@@ -593,12 +451,14 @@ struct Entry {
     // Actual writes since the last CALL, relative to current RSP.
     // A frame large enough to hold the bytes does not supply them.
     StackMask outgoing;
+    int fill_first=0,fill_end=0;  // repeated local initialization, never a submission
     // A whole incoming low lane copied to an outgoing stack position.
     // One plus the slot index, with the upper 16 indices for doubles.
     std::array<Byte,4> scalar_submission{};
     StackScalars::Local stack_values;
     void reset_outgoing() {
         outgoing={};
+        fill_first=fill_end=0;
         scalar_submission={};
     }
     std::array<Copies,4> saved{};
@@ -657,7 +517,15 @@ struct Entry {
     // Keep the same stack selector through successive dispatches.
     // An earlier explicit test of that input can exclude an arm.
     unsigned table_inputs=0,table_regs=0;
-    void uncertain_write() { pristine=false; table_inputs=table_regs=0; }
+    // A local REP can destroy saved copies without touching any
+    // incoming byte. This extra check belongs to the index retry.
+    enum : Byte { Private=1,Other=2,Split=4 };
+    Byte writes=0;
+    void uncertain_write(bool local=false) {
+        pristine=false;
+        table_inputs=table_regs=0;
+        if (!local && writes) writes=Other;
+    }
     void test_input(unsigned slots) {
         if (slots&table_inputs) {
             table_inputs&=~slots;
@@ -681,7 +549,6 @@ struct Entry {
     bool operator==(const Entry &) const = default;
 
     void track(const Ins &ins,const Operand *v) {
-        if (indices) indices->step(ins,v);
         if (const auto f=ins.cpu_flags) {
             if ((f->modified|f->set_1|f->undefined)&ZYDIS_CPUFLAG_DF) clear_direction=false;
             else if (f->set_0&ZYDIS_CPUFLAG_DF) clear_direction=true;
@@ -696,8 +563,6 @@ struct Entry {
     }
 
     void join(const Entry &other,Byte &unverified) {
-        if (indices && other.indices) indices->join(*other.indices);
-        else indices.reset();
         if (repetitions!=other.repetitions) repetitions.reset();
         clear_direction&=other.clear_direction;
         live.merge(other.live);
@@ -721,11 +586,14 @@ struct Entry {
         pristine&=other.pristine;
         table_inputs|=other.table_inputs;
         table_regs|=other.table_regs;
+        writes|=other.writes;
         receiver_exit|=other.receiver_exit;
         if (address_call!=other.address_call) address_call=0;
         if (return_call!=other.return_call) return_call=0;
         home&=other.home;
         outgoing&=other.outgoing;
+        fill_first=std::max(fill_first,other.fill_first);
+        fill_end=std::min(fill_end,other.fill_end);
         stack_values.intersect(other.stack_values);
         for (unsigned i=0;i<scalar_submission.size();++i)
             if (scalar_submission[i]!=other.scalar_submission[i]) scalar_submission[i]=0;
@@ -780,7 +648,6 @@ struct Entry {
         reset_outgoing();
         stack_values={};
         imports.call(trusted);
-        if (indices) indices->call(trusted);
         repetitions.reset();
         clear_direction&=trusted;
         expose_frame();
@@ -909,12 +776,17 @@ struct EntryFlow {
         std::vector<AbiBody::Ptr> tails;
     };
     Tables *tables=nullptr;
-    std::vector<bool> seen;
+    enum Visit : Byte { Unseen, Visited, Imported, Indexed };
+    std::vector<Visit> seen;
+    std::span<const Visit> previous;
     std::vector<Byte> aliases;
     unsigned unseen=0,level=0,visits=0;
     unsigned selected=FunctionCFG::absent;
     bool stopped=false;
-    std::optional<FrameIndex> taken,fall;
+    std::vector<IntegerDemand> indices;
+    std::vector<IndexWindow> windows;
+    unsigned consumers=0,unresolved=0;
+    bool entry_write=false;
     WinCallPath *path=nullptr;
     EntryCheck *check=nullptr;
     bool direct_first() const {return check && check->kind==EntryCheck::Kind::Direct;}
@@ -1228,11 +1100,11 @@ struct EntryFlow {
                 if (!out.table_inputs) out.table_regs=0;
             }
         }
-        if (taken) {
-            const auto &block=graph().blocks[id];
-            out.indices=to==block.taken ? taken : fall;
-            if (block.taken==block.fall) out.indices->join(*fall);
-        }
+        // A load immediately after a join has an intact witness if
+        // one arm is clean. Another conditional can separate the two
+        // histories again, so never carry a mixed witness past it.
+        if (out.writes==(Entry::Private|Entry::Other) && graph().blocks[id].split())
+            out.writes|=Entry::Split;
         return true;
     }
 
@@ -1634,6 +1506,7 @@ struct EntryFlow {
             reads.conflict=true;
             return;
         }
+        entry_write|=write;
         const auto i=(pos-base_slot)/8;
         if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) s.test_input(1u<<i);
         if (v.size>64 || pos%8+v.size/8>8) {
@@ -1666,6 +1539,13 @@ struct EntryFlow {
             } else {
                 const auto used=static_cast<Byte>(!op && !(pos%8) ? live&tested_bytes(ins,ops) : live);
                 reads.needed[i]|=used;
+                if ((s.writes&Entry::Private) && !s.escaped && !(pos%8) && used==mask &&
+                    (v.size==32 || v.size==64) &&
+                    v.actions==ZYDIS_OPERAND_ACTION_READ && v.mem.base==ZYDIS_REGISTER_RSP &&
+                    v.mem.index==ZYDIS_REGISTER_NONE && !(ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) {
+                    if (s.writes&Entry::Split) unresolved|=1u<<i;
+                    else consumers|=1u<<i;
+                }
                 if (!(pos%8) && used==mask && (v.actions&ZYDIS_OPERAND_ACTION_READ) &&
                     s.pristine && !s.escaped && local_integer(s,ins)) reads.local_stack[i]|=used;
             }
@@ -1764,6 +1644,56 @@ struct EntryFlow {
         }
     }
 
+    // The index is a machine value at this exact use. Unlike the
+    // register equations, the frame and initialised bytes depend on
+    // the incoming transfer and must be checked again on each visit.
+    bool local_index(const Entry &s,U32 ip,const Ins &ins,const Operand &v,int base) {
+        const auto &mem=v.mem;
+        const auto id=gpr_number(mem.index),sp=s.relative[4];
+        if (id<0 || id==4 || (base!=4 && base!=5) || sp==none || sp==unknown ||
+            s.relative[base]==none || s.relative[base]==unknown || s.relative[id]!=none ||
+            !mem.scale || mem.scale>8 || mem.disp.value < -span || mem.disp.value>span ||
+            !v.size || v.size>64 || v.size%8 || ins.address_width!=64 ||
+            (v.actions!=ZYDIS_OPERAND_ACTION_READ && v.actions!=ZYDIS_OPERAND_ACTION_WRITE) ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+
+        const auto pos=graph().index_at(ip);
+        if (previous.empty()) {
+            if (!level && !check && !path && !return_entry && pos<seen.size() && seen[pos]!=Indexed) {
+                seen[pos]=Indexed;
+                indices.push_back({pos,unsigned(id)});
+            }
+            return false;
+        }
+        const auto it=std::ranges::lower_bound(indices,pos,{},&IntegerDemand::position);
+        if (it==indices.end() || it->position!=pos || it->reg!=unsigned(id)) return false;
+        const auto &window=windows[it-indices.begin()];
+        const auto &x=it->value;
+        const bool guarded=window.first<=window.last;
+        if (x.is_bottom() || x.hi>span || window.last>span) return false;
+        const auto origin=s.relative[base]+mem.disp.value;
+        const auto first=origin+std::int64_t(std::min(x.lo,window.first))*mem.scale;
+        const auto last=origin+std::int64_t(std::max(x.hi,window.last))*mem.scale;
+        const auto end=last+v.size/8;
+        if (first<sp || end>0) return false;
+        const auto overlaps=[&](const Entry::FrameCopy &saved) {
+            return saved.mask && end>saved.pos && first<saved.pos+(saved.mask==255 ? 8 : 4);
+        };
+        if (v.actions==ZYDIS_OPERAND_ACTION_READ && (std::ranges::any_of(s.frame,overlaps) ||
+            std::ranges::any_of(s.scalar_saves,overlaps))) return false;
+        if (!guarded || v.actions!=ZYDIS_OPERAND_ACTION_READ ||
+            (first>=s.fill_first && end<=s.fill_end)) return true;
+        // Individual stores can cover a table with padding. Test only
+        // the lanes read, but include the entire advertised window.
+        for (auto at=first;at<=last;at+=mem.scale) {
+            if (!work) return false;
+            --work;
+            const auto bytes=StackMask::bytes(at-sp-32,v.size/8);
+            if (!bytes || (bytes&~s.outgoing)) return false;
+        }
+        return true;
+    }
+
     bool transfer(Entry &s,U32 ip,const Ins &ins,const Operand *v,bool head) {
         s.imports.step(image,ip,ins,v);
         const auto m=ins.mnemonic;
@@ -1774,7 +1704,13 @@ struct EntryFlow {
         bool copy=false;
         int length=0;
         if (repeat && !repeat_access(s,ins,copy,length)) return false;
-        if (repeat) s.reset_outgoing();
+        if (repeat) {
+            s.reset_outgoing();
+            if (!previous.empty() && length && dst!=none && s.clear_direction) {
+                s.fill_first=dst;
+                s.fill_end=dst+length;
+            }
+        }
         if (s.extra_xmm && win64_extended_xmm_read(ins,v,s.extra_xmm)) {
             reads.conflict=true;
             return false;
@@ -1864,8 +1800,11 @@ struct EntryFlow {
             const bool load=i==1 && (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX ||
                             m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD);
             const bool store=!i && m==ZYDIS_MNEMONIC_MOV && a.actions==ZYDIS_OPERAND_ACTION_WRITE;
-            const bool indexed=s.indices && !private_copies && !s.scratch_live && (load || store) &&
-                (base==4 || base==5) && s.indices->local(ins,a,s.relative[base],s.relative[4]);
+            const int from=store && n==2 && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER ?
+                gpr_number(v[1].reg.value) : -1;
+            const bool indexed=!private_copies && !s.scratch_live && (load || store) &&
+                (from<0 || s.relative[from]==none) &&
+                a.mem.index!=ZYDIS_REGISTER_NONE && local_index(s,ip,ins,a,base);
             // An indexed store stays inside the verified allocation
             // but can still overlap any of our private snapshots.
             if (indexed && store) {
@@ -1970,7 +1909,7 @@ struct EntryFlow {
             s.relative[7]=advance(dst);
             if (copy) s.relative[6]=advance(src);
             s.relative[1]=none;
-            s.uncertain_write();
+            s.uncertain_write(dst!=none && dst!=unknown);
             s.invalidate();
         }
         s.allocation=0;
@@ -2474,8 +2413,9 @@ struct EntryFlow {
         }
         const auto &ins=*operation.ins;
         const auto *v=operation.operands.data();
-        if (!owner && !seen[i]) {
-            seen[i]=true;
+        const bool initial=!owner && seen[i]==Unseen;
+        if (initial) {
+            seen[i]=Visited;
             --unseen;
             if (untouched && !other_transfer && !path) inspect_bank(ins,v,s);
         }
@@ -2568,7 +2508,6 @@ struct EntryFlow {
                 s.stack_values={};
                 s.staged_pointer={};
                 s.imports.call(false);
-                if (s.indices) s.indices->call(false);
                 s.repetitions.reset();
                 // The size in RAX and the argument bank survive
                 // this helper. Decode the checked SUB normally.
@@ -2581,6 +2520,13 @@ struct EntryFlow {
                 access(s,ins,v,0,s.address(ins,v[0]));
             WinImportResult result{};
             const bool trusted=imported(s,ins,v,next,result);
+            // Borrow only a nonvolatile value across an import
+            // verified on every visit to this same frozen graph.
+            if (!owner && (initial || !trusted)) seen[i]=trusted ? Imported : Visited;
+            if (!trusted && i<previous.size() && previous[i]==Imported) {
+                reads.conflict=true;
+                return Route::Reject;
+            }
             fixed=trusted && !level && !path && !owner && next<end &&
                 end-next<=ZYDIS_MAX_INSTRUCTION_LENGTH && v[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
                 v[0].mem.base==ZYDIS_REGISTER_RIP;
@@ -2649,8 +2595,6 @@ struct EntryFlow {
                 return Route::Done;
             }
             const auto target=std::int64_t(next)+ins.raw.imm[0].value.s;
-            const auto prior=s.indices;
-            if (s.indices) s.indices->edge(ins.mnemonic,true);
             s.track(ins,v);
             if (target<first || target>=end) {
                 follow(s,target,level);
@@ -2661,12 +2605,6 @@ struct EntryFlow {
             }
             if (kind==ZYDIS_CATEGORY_COND_BR) {
                 if (block.fall==FunctionCFG::absent && !missing(next)) return Route::Reject;
-                if (prior) {
-                    taken=s.indices;
-                    fall=prior;
-                    fall->edge(ins.mnemonic,false);
-                    fall->step(ins,v);
-                }
             }
             stopped=false;
             return Route::Done;
@@ -2702,7 +2640,6 @@ struct EntryFlow {
         selected=FunctionCFG::absent;
         pointer.split();
         stopped=true;
-        taken.reset();
         ScalarExponent test;
         bool fixed=false;
         for (unsigned i=block.first;i<=block.last;++i) {
@@ -2749,6 +2686,17 @@ struct EntryFlow {
             seen.resize(unseen);
         }
         const auto &cfg=graph();
+        if (!previous.empty()) {
+            // Batch only uses observed on the first walk. The slot
+            // remains a demand, even if the subscript repeats in a loop.
+            std::ranges::sort(indices,{},&IntegerDemand::position);
+            windows.resize(indices.size());
+            const auto preserves=[this](unsigned i,unsigned reg,const Ins &) {
+                return i<previous.size() && previous[i]==Imported &&
+                    (win64_abi.preserved_gpr()&(1u<<reg));
+            };
+            if (!entered_registers(image,cfg,indices,{},work,preserves,windows)) return;
+        }
         if (!owner && !path && !depth) aliases.resize(cfg.blocks.size());
         reads.complete=true;
         const auto solved=path ? specialize(start) :
@@ -2862,7 +2810,7 @@ WinEntryReads win64_unframed_return(const Image &image,U32 target,unsigned &work
 
 static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
                                    const FunctionCode *owner,WinCallPath *path,PrivateCopies *copies,
-                                   bool bounded_indices=false,Byte classify=0,U32 leaf_end=0,
+                                   EntryFlow *retry=nullptr,Byte classify=0,U32 leaf_end=0,
                                    EntryCheck *check=nullptr) {
     if (!work) return {};
     bool plain=false;
@@ -2886,7 +2834,12 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     }
     Entry start;
     if (!owner && !path && !copies && !classify) start.receiver_exit=Entry::Clean;
-    if (bounded_indices) start.indices.emplace();
+    if (retry) {
+        audit.local=std::move(retry->local);
+        audit.previous=retry->seen;
+        audit.indices=std::move(retry->indices);
+        start.writes=Entry::Private;
+    }
     start.live=audit.registers.initial();
     start.lanes.start(classify);
     start.live[0]=start.live[10]=start.live[11]=255;
@@ -2929,27 +2882,42 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
             std::ranges::any_of(out.bytes,[](Byte mask){return mask!=0;})) return {};
         return out;
     }
-    audit.local.reset();
     if (check) return audit.reads;  // no unguarded retry of a guarded projection
-    if (!bounded_indices && !classify && !owner && !path && !copies && out.indexed && !out.complete &&
-        !out.conflict && steps && steps>=allowance-steps) {
+    if (retry) {
+        // An unrelated open edge cannot erase a directly consumed
+        // intact slot on a proven arm. Do not borrow completeness.
+        auto &prior=retry->reads;
+        if (!out.complete && steps && !audit.unseen && out.normal && !out.conflict &&
+            !out.escaped && !out.self_call && !out.returned_storage && !audit.entry_write &&
+            !out.scalar_slots && !out.floating && out.bytes==out.needed) {
+            for (auto bits=audit.consumers&~audit.unresolved;bits;bits&=bits-1) {
+                const auto i=std::countr_zero(bits);
+                if (!prior.bytes[i] && !prior.needed[i]) prior.bytes[i]=prior.needed[i]=out.bytes[i];
+            }
+        }
+        return out;
+    }
+    if (!classify && !owner && !path && !copies && out.indexed && !out.complete &&
+        !out.conflict && steps && steps>=allowance-steps && !audit.indices.empty() && audit.local && audit.local->graph &&
+        audit.local->graph->partition_valid && audit.local->ordinary(image)) {
         // Reuse only the remaining allowance. A cache hit pays for
         // both walks, even when this optional pass fails.
         const auto before=steps;
-        auto refined=inspect_reads(image,target,steps,nullptr,nullptr,nullptr,true);
+        auto refined=inspect_reads(image,target,steps,nullptr,nullptr,nullptr,&audit);
         work-=before-steps;
         if (refined.complete && !refined.conflict) return refined;
     }
+    audit.local.reset();
     // Precision adds states to the fixed point. Never charge an
     // unrelated integer proof for them or let a second cutoff erase
     // a completed entry walk. The cache bills both inspections.
-    if (!classify && !bounded_indices && !owner && !path && !copies && out.complete && out.normal &&
+    if (!classify && !owner && !path && !copies && out.complete && out.normal &&
         out.typed && !out.conflict && !out.self_call && !out.escaped && !out.indexed && !out.modified &&
         !out.returned_storage && !out.untraced && steps && steps>=allowance-steps &&
         (out.return_lanes==0x00f0 || out.return_lanes==0x0f00 || out.return_lanes==0xf000)) {
         const auto before=steps;
         const auto ordinal=static_cast<Byte>(std::countr_zero(out.return_lanes)/4);
-        auto refined=inspect_reads(image,target,steps,nullptr,nullptr,nullptr,false,ordinal);
+        auto refined=inspect_reads(image,target,steps,nullptr,nullptr,nullptr,nullptr,ordinal);
         work-=before-steps;
         if (refined.complete && !refined.conflict) return refined;
     }
@@ -2973,7 +2941,7 @@ void EntryCheck::cross(const Image &image,Entry &s,U32 target,unsigned &work) co
         EntryCheck child{kind==Kind::Relay ? Kind::Helper : Kind::Leaf,carriers};
         const auto cap=std::min(work,kind==Kind::Relay ? win64_relay_limit : win64_helper_limit);
         auto left=cap;
-        const auto r=inspect_reads(image,target,left,nullptr,nullptr,nullptr,false,0,0,&child);
+        const auto r=inspect_reads(image,target,left,nullptr,nullptr,nullptr,nullptr,0,0,&child);
         work-=cap-left;
         if (r.complete && r.normal && r.independent_return && !r.self_call &&
             !r.conflict && !(r.written_gpr&carriers)) return;
@@ -2986,7 +2954,7 @@ void EntryCheck::cross(const Image &image,Entry &s,U32 target,unsigned &work) co
 WinEntryReads win64_stack_reads(const Image &image,U32 target,unsigned &work,const FunctionCode *owner,Byte relay) {
     if (relay && (!std::has_single_bit(relay) || relay>8 || owner)) return {};
     EntryCheck check{EntryCheck::Kind::Relay,relay};
-    return inspect_reads(image,target,work,owner,nullptr,nullptr,false,0,0,relay ? &check : nullptr);
+    return inspect_reads(image,target,work,owner,nullptr,nullptr,nullptr,0,0,relay ? &check : nullptr);
 }
 
 Byte win64_residual_inputs(const Image &image,U32 ip,const Ins &ins,const Operand *ops,Byte pending) {
@@ -3126,7 +3094,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 auto left=limit;
                 const bool endpoint=physical && !start;
                 EntryCheck check{endpoint ? EntryCheck::Kind::Operand : EntryCheck::Kind::Direct,need};
-                const auto child=(direct || endpoint) ? inspect_reads(image,edge.target,left,nullptr,nullptr,nullptr,false,0,0,&check) :
+                const auto child=(direct || endpoint) ? inspect_reads(image,edge.target,left,nullptr,nullptr,nullptr,nullptr,0,0,&check) :
                     physical ? win64_stack_reads(image,edge.target,left,nullptr,need) : cached_stack_reads(image,edge.target,left);
                 budget.spend(limit-left);
                 if (child.conflict || child.self_call || child.returned_storage) continue;
@@ -3282,7 +3250,7 @@ static WinEntryReads scalar_helper(const Image &image,U32 target,unsigned &work)
     if (image.runtime_piece(target)) return cached_stack_reads(image,target,work);
     const auto n=win64_leaf_window(image,target,work);
     if (!n) return {};
-    return inspect_reads(image,target,work,nullptr,nullptr,nullptr,false,0,target+n);
+    return inspect_reads(image,target,work,nullptr,nullptr,nullptr,nullptr,0,target+n);
 }
 
 // Local evidence only. The caller must supply a same-precision

@@ -18,6 +18,114 @@ SAVE = B("4c896c2428")
 ARMS = SAVE+B("4531ed"), SAVE+B("41bd01000000")
 
 
+def table_read(exe, path, body):
+    head = B("4883ec38 8b01 03c2 4401c0 4401c8 c744242c05000000 c744243406000000")
+    row, = view(exe, path, head+body+B("4883c438 c3"), [GROUP], target_unwind="01040100 04620000")
+    return "sub_1000(" in row
+
+
+def private_index(exe, path):
+    # Either arm can select the last private dword. The full scaled
+    # interval must fit and cannot read part of a saved input pointer.
+    def inspect(first, last, offset=0x24, save=b"", step=b""):
+        branch = fork(B(first), B(last))
+        load = B("8b4cd4")+bytes([offset])+B("01c8 03442460")
+        return table_read(exe, path, save+branch+step+load)
+
+    one, two, three = "ba01000000", "ba02000000", "ba03000000"
+    for a, b in ((one, two), (two, one)):
+        assert inspect(a, b)
+        assert not inspect(a, b, offset=0x25)
+        assert not inspect(a, b, save=B("48894c2430"))
+        assert not inspect(a, b, step=B("ffc2"))
+    for other in (three, "90", "b201", "48ba0100000001000000"):
+        assert not inspect(one, other)
+        assert not inspect(other, one)
+
+    # A whole byte read can bound a later store even if the memory
+    # contents are unknown. The last possible dword ends at the first
+    # byte of the return address. Check the bound after every edit.
+    def bounded_write(index="0fb611", displacement=0x28, extra=b""):
+        head = B("4881ec28040000 8b01 03c2 4401c0 4401c8")
+        store = B(index+"894494")+bytes([displacement])
+        target = head+store+extra+B("03842450040000 4881c428040000 c3")
+        row, = view(exe, path, target, [GROUP], target_unwind="01070200 07018500")
+        return "sub_1000(" in row
+
+    assert bounded_write()
+    for bad in (dict(index="0fb711"), dict(index="0fb611 ffc2"), dict(displacement=0x29)):
+        assert not bounded_write(**bad), bad
+    # An earlier checked store does not authorize the next index.
+    for unknown in (B("8b049c"), B("89849c50040000")):
+        assert not bounded_write(extra=fork(unknown, B("90")))
+        assert not bounded_write(extra=fork(B("90"), unknown))
+
+
+def biased_indexes(exe, path):
+    # The load consumes the fifth position only on the checked edge.
+    # The compared dword cannot eliminate an unknown upper half.
+    def checked(value="0fb611", address="448d52f4", test="4183fa01", before="", after="", rel=0xcc,
+                arm=0x77, negate=False):
+        body = B(after+" 448b5cd4")+bytes([rel])+B("4401d8 03442460")
+        branch = bytes([arm ^ 1, 2, 0xeb, len(body)]) if negate else bytes([arm, len(body)])
+        return B(value+address+before+test)+branch+body
+
+    def biased(**kwargs):
+        return table_read(exe, path, checked(**kwargs))
+
+    # Two independently loaded indices in the same physical register
+    # address the same cells through different comparison windows.
+    for rel, ok in ((0xc4, True), (0xc5, False), (0xcc, False)):
+        a, b = checked(), checked(address="448d52f3", rel=rel)
+        assert table_read(exe, path, a+b) == ok
+        assert table_read(exe, path, b+a) == ok
+
+    for inverse in (False, True):
+        assert biased(negate=inverse)
+        assert biased(negate=inverse, test="4183fa02", arm=0x73)
+        assert biased(negate=inverse, value="488b11", address="4c8d52f4", test="4983fa01")
+        for bad in (dict(rel=0xcd), dict(value="488b11"), dict(address="67448d52f4"),
+                    dict(value="8b11", address="448d520c"), dict(test="4183faff"),
+                    dict(before="48ffc2"), dict(before="49ffc2"), dict(before="41b201"),
+                    dict(after="48ffc2"), dict(after="b2ff")):
+            assert not biased(negate=inverse, **bad), bad
+
+    # The incoming loop index is independent of the byte range
+    # initialized before each access. Validate both even when the
+    # latch can narrow the set of actually visited elements.
+    def latch(module="KERNEL32.dll", symbol="GetLastError", *, volatile=False, offset=0xe8,
+              repeated=None, cap=1, cond=0x77,
+              change="", step="48ffc3", limit=20):
+        head = B("5753 4883ec38") + B("31c0" if volatile else "31db")
+        access = B("8b4c84" if volatile else "8b4c9c") + bytes([offset])
+        loop = B("c744242805000000 c744242c06000000")
+        if repeated is not None:
+            loop = B("488d7c2428 b9")+struct.pack("<I", repeated)+B("31c0 f3ab")
+        loop += B("448d40f0" if volatile else "448d53f0")+B("4183fa")+bytes([cap, cond, 4])+access
+        loop += B("ff15") + struct.pack("<i", 0x2160-0x1000-len(head)-len(loop)-6)
+        loop += B("48ffc04883f8" if volatile else change+step+"4883fb") + bytes([limit])
+        target = head + loop + B("75") + bytes([256-len(loop)-2]) + B("4883c438 5b5f c3")
+        start = 0x1000 + ((len(target)+15) & -16)
+        pc = start+4
+        caller = B("4883ec28")+direct(0xe8, pc, 0x1000)+B("4883c428 c3")
+        data, entries = program([target, caller])
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        append_unwind(data, ["01060300 0662 0230 0170 0000", "01040100 04420000"])
+        add_crt_import(data, module, symbol)
+        path.write_bytes(data)
+        cmds = [f"explain call:rva:{pc:x} 1", f"explain {start:x} 128"]
+        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session-compact")]
+        assert rows[:2] == rows[2:][::-1], rows
+        return rows[:2]
+
+    for rows in (latch(), latch(repeated=2)):
+        assert all("sub_1000()" in row for row in rows), rows
+    for bad in (dict(module="other.dll"), dict(symbol="UnknownFn"), dict(volatile=True),
+                dict(change="4889c3"), dict(step="4883c302", limit=21), dict(cond=0x7f),
+                dict(offset=0xe9), dict(repeated=1), dict(cap=3, limit=18)):
+        assert all("sub_1000()" not in row for row in latch(**bad)), bad
+
+
 def named_locals(exe, path):
     from native_leaf_slots import named_charge
     from test_native_debug import indexed_frame
@@ -646,4 +754,6 @@ if __name__ == "__main__":
         joined_error(exe, path)
         frame_inputs(exe, path)
         named_locals(exe, path)
+        private_index(exe, path)
+        biased_indexes(exe, path)
     print("[PASS] x86-64 stack evidence")
