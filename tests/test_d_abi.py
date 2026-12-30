@@ -1749,10 +1749,52 @@ def receiver_origins(exe, path):
         check(data, count == 382, count, entry=0x1200)
 
 
+def packed_installs(exe, path):
+    from test_native_dispatch_targets import BASE, object_image, relocations
+    data = object_image(B("488b4908 488b01 ff6008"))
+    struct.pack_into("<I", data, 0x98+240+8, 0x200)
+    struct.pack_into("<3Q", data, 0x640, 0, BASE+0x2290, BASE+0x1090)
+    struct.pack_into("<2Q", data, 0x690, BASE+0x2160, BASE+0x22c0)
+    struct.pack_into("16s", data, 0x6c0, b"4Node")
+    relocations(data, 0x68, 0x70, 0x78, 0xa0, 0xa8, 0x248, 0x250)
+    # A second vptr at +32 identifies the embedded member in the owner.
+    ctor = B("488d05")+struct.pack("<i", 0x2070-0x1107)+B("488901 48894120 c3")
+    data[0x300:0x300+len(ctor)] = ctor
+    struct.pack_into("<II", data, 0x98+136, 0x2300, 36)
+    struct.pack_into("<9I", data, 0x700, 0x1000, 0x1050, 0, 0x1100, 0x1100+len(ctor), 0, 0x1160, 0x1161, 0)
+    struct.pack_into("<II", data, 0x98+112, 0x2330, 0xd0)
+    struct.pack_into("<5I", data, 0x744, 3, 3, 0x2360, 0x2370, 0x2380)
+    struct.pack_into("<3I", data, 0x760, 0x1160, 0x1100, 0x1000)
+    struct.pack_into("<3I", data, 0x770, 0x2390, 0x23b0, 0x23d0)
+    struct.pack_into("<3H", data, 0x780, 0, 1, 2)
+    struct.pack_into("32s32s32s", data, 0x790, b"_ZN6Widget4makeEv", b"_ZN6WidgetC2Ev", b"_ZNK4Node4showEv")
+
+    setup = B("488d05")+struct.pack("<i", 0x2250-0x1167)+B("66480f6ec0 488d4120 66480f6ec8")
+
+    def linked(change="", packed="660f6cc1 0f1102"):
+        body = setup+B(packed+change+" c3")
+        data[0x360:0x360+len(body)] = body
+        struct.pack_into("<I", data, 0x71c, 0x1160+len(body))
+        path.write_bytes(data)
+        cmds = ["explain 1000 96", "function-asm 1000 96", "xref 1080"]
+        rows = list(map(text, run(exe, path, cmds+cmds[::-1], mode="--session-compact")))
+        assert rows == rows[::-1] and "indirect-" not in rows[2], rows
+        assert ("=> +0x1080" in rows[0]) == ("=> +0x1080" in rows[1]), rows
+        return "if " in rows[0] and "=> +0x1080" in rows[0]
+
+    assert linked()
+    assert linked("c642ff00") and linked("488d42ff c60000")
+    assert linked("c6421000")
+    assert not linked(packed="660f6cc8 0f110a")
+    for store in ("66c742ff0000", "c6420700", "c6420800", "c6420f00", "42c644020800",
+                  "4e8d1c02 41c6430800", "4a8d1402 c6420800"):
+        assert not linked(store), store
+
+
 def callback_flow(exe, path):
     # A writable callback and one exported setter. The x64 runtime
     # table fixes the setter extent unless it is explicitly omitted.
-    def evidence(prefix, *, lane="488915", tail="c3", inferred=False):
+    def evidence(prefix, *, lane="488915", tail="c3", inferred=False, offset=0):
         code = B(prefix+lane)
         image, entries = program([B("ff25 00000000"), code+bytes(4)+B(tail), B("31c0 c3")])
         section = 0x98+240+40
@@ -1767,7 +1809,7 @@ def callback_flow(exe, path):
         struct.pack_into("<2H", image, raw+0x190, 0, 1)
         struct.pack_into("16s16s", image, raw+0x1a0, b"Current", b"Install")
         struct.pack_into("<i", image, 0x202, rva+0x100-entries[0]-6)
-        struct.pack_into("<i", image, 0x210+len(code), rva+0x100-entries[1]-len(code)-4)
+        struct.pack_into("<i", image, 0x210+len(code), rva+0x100+offset-entries[1]-len(code)-4)
         if inferred:
             struct.pack_into("<I", image, 0x98+140, 12)
         path.write_bytes(image)
@@ -1810,7 +1852,18 @@ def callback_flow(exe, path):
         assert not retains(high+change+low)
     assert retains("66480f6ef0 ffd3 66480f7ef0")
 
+    # Only the upper qword is the exported variable. Unpacking
+    # the zeroed high lanes leaves this destination empty.
+    pair = initial+"66480f6ec8 660fefc0 "
+    def packed(order):
+        row = evidence(pair+order, lane="0f1105", offset=-8)
+        return "retained => +0x1000" in row
+
+    assert packed("660f6cc1")
+    assert not packed("660f6dc1")
+
 def win64(exe, path):
+    packed_installs(exe, path)
     callback_flow(exe, path)
     receiver_origins(exe, path)
     recursive_reset(exe, path)

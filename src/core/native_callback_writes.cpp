@@ -66,19 +66,15 @@ Value code(const Image &image,std::uint32_t rva) {
     return {rva,Value::Code};
 }
 
-struct Write {
-    std::uint32_t variable=0,offset=0,bytes=0;
-    DispatchPair lanes{};
-};
 struct Node {
     unsigned index=UINT32_MAX;
-    Write write;
+    DispatchStore write;
     std::uint32_t next=0,end=0,equal=0;
     bool inverted=false,returns=false;
     Image::CallbackWrites::Selector selector;
 };
 
-void transfer(DispatchStep op,FilePointers &slots,Write &write) {
+void transfer(DispatchStep<> op,FilePointers &slots,DispatchStore &write) {
     write={};
     auto &[image,ip,ins,operands,regs]=op;
     if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
@@ -95,24 +91,19 @@ void transfer(DispatchStep op,FilePointers &slots,Write &write) {
             if (ins.mnemonic==ZYDIS_MNEMONIC_LEA) result[0]=code(image,*addr);
             else if (src.size==64 && named_variable(image,slots,*addr)) result[0]={*addr,Value::Object};
             else if (slots.fixed_word(*addr,src.size/8))
-                for (unsigned i=0;i<src.size/64;++i)
+                for (unsigned i=0;i<result.size() && i<src.size/64;++i)
                     if (const auto ptr=slots.get(*addr+8*i)) result[i]=code(image,*ptr);
-        } else if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA) {
+        } else if (ins.mnemonic==ZYDIS_MNEMONIC_LEA) result[0]=op.relative(src,Value::Object);
+        else {
             const auto base=op.address(src);
-            if (base.kind==Value::Pointer && base.off<=0xfff0)
-                for (unsigned i=0;i<src.size/64;++i)
-                    result[i]={base.id,Value::Member,base.abi,base.off+8*i};
+            if (base.kind==Value::Pointer && base.off>=0 && base.off<=0xfff0)
+                for (unsigned i=0;i<result.size() && i<src.size/64;++i)
+                    result[i]={base.id,Value::Member,base.abi,base.off+8*int(i)};
         }
         return result;
     };
     op.apply(load,[&](unsigned j,const auto &dst,DispatchPair value) {
-        if (j || !dst.size) return;
-        const auto base=op.address(dst);
-        if (base.kind==Value::Object) {
-            for (auto &x:value) x.abi|=base.abi;
-            write={base.id,base.off,dst.size/8u,value};
-        } else if (const auto addr=static_address(image,ip,ins,dst))
-            write={*addr,direct,dst.size/8u,value};
+        if (const auto w=dispatch_store(op,Value::Object,j,dst,value)) write=w;
     });
 }
 
@@ -202,7 +193,7 @@ struct CallbackFlow {
             while (last!=nodes.end() && last->second.next) last=nodes.find(last->second.next);
             if (last!=nodes.end() && last->second.returns)
                 for (auto it=first;it!=last;++it)
-                    if (it->second.write.variable) it->second.selector={reg,key};
+                    if (it->second.write) it->second.selector={reg,key};
             if (branch.inverted) break;
         }
     }
@@ -224,8 +215,7 @@ void collect_writes(const Image &image,FilePointers &slots,std::uint32_t entry,s
     if (!flow.linear) flow.selector_arms();
     for (const auto &[ip,n]:nodes) {
         const auto &w=n.write;
-        if (!w.variable) continue;
-        for (unsigned lane=0;lane<2 && lane*8+8<=w.bytes;++lane) {
+        for (unsigned lane=0;lane<w.count();++lane) {
             const auto value=w.lanes[lane];
             // A literal is a conditional target. A caller-supplied value
             // explains why this list is open, but is never itself an edge.
@@ -234,20 +224,16 @@ void collect_writes(const Image &image,FilePointers &slots,std::uint32_t entry,s
                             value.id!=callback_register(n.selector.reg));
             const bool setter=(value.kind==Value::Pointer || value.kind==Value::Member) && path;
             if (!setter && value.kind!=Value::Code) continue;
-            const auto absolute=w.offset==direct;
-            const auto variable=absolute ? w.variable+lane*8 : w.variable;
-            if (absolute && (variable<w.variable || !data_slot(image,slots,variable))) continue;
-            const auto field=absolute ? direct : w.offset+lane*8;
+            const auto at=w.start+lane*8;
+            if (at<0 || at>=UINT32_MAX) continue;
+            const auto position=static_cast<std::uint32_t>(at);
+            const auto variable=w.base ? w.base : position;
+            if (!w.base && !data_slot(image,slots,variable)) continue;
+            const auto field=w.base ? position : direct;
             auto next=n.next;
             while (next) {
                 const auto &after=nodes.at(next);
-                const auto &later=after.write;
-                // A byte within an exported pointer generally has no symbol.
-                // Compare every recorded absolute store, including unaligned ones.
-                if (absolute ? (later.offset==direct && later.variable<std::uint64_t(variable)+8 &&
-                                std::uint64_t(later.variable)+later.bytes>variable)
-                             : (later.variable==variable && later.offset!=direct &&
-                                later.offset<field+8 && later.offset+later.bytes>field)) break;
+                if (after.write.overlaps(w.base,at)) break;
                 next=after.next;
             }
             if (next) continue;

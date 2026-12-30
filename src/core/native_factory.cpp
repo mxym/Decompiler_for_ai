@@ -1,6 +1,5 @@
 #include "native_function.hpp"
-#include "native_callback_lanes.hpp"
-#include "native_xref_decode.hpp"
+#include "native_dispatch_registers.hpp"
 #include "native_xref_indirect.hpp"
 
 namespace dfa::native {
@@ -77,14 +76,6 @@ struct Path {
     }
 };
 
-Pointer address(const Image &image,const Path &p,std::uint32_t ip,const ZydisDecodedInstruction &ins,
-                const ZydisDecodedOperand &op) {
-    if (ins.address_width!=64 || op.mem.index!=ZYDIS_REGISTER_NONE ||
-        op.mem.segment==ZYDIS_REGISTER_FS || op.mem.segment==ZYDIS_REGISTER_GS) return {};
-    if (const auto slot=static_address(image,ip,ins,op)) return {Global,*slot};
-    return p.reg(op.mem.base).add(op.mem.disp.value);
-}
-
 bool transfer(const Image &image,FilePointers &slots,Path &p,std::uint32_t ip,
               const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
     const auto m=ins.mnemonic;
@@ -108,61 +99,38 @@ bool transfer(const Image &image,FilePointers &slots,Path &p,std::uint32_t ip,
         }
         return p.regs[4].offset<=0;
     }
-    // Evaluate both lanes before invalidating either destination. The low
-    // lane often contains the old value of the destination register.
-    Pointer values[2];
-    auto source=[&](const ZydisDecodedOperand &src,unsigned lane=0)->Pointer {
-        if (src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-            const auto id=callback_register(src.reg.value);
-            if (id<16) return !lane && src.size==64 ? p.regs[id] : Pointer{};
-            if (id<48) return p.regs[id+lane];
-        } else if (src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size>=64*(lane+1)) {
-            const auto at=address(image,p,ip,ins,src).add(lane*8);
-            if (at.space==Global && at.offset>0 && at.offset<=UINT32_MAX)
-                if (auto ptr=slots.mapped(static_cast<std::uint32_t>(at.offset))) return {Global,*ptr};
-            return p.load(at);
-        }
-        return {};
+    DispatchStep<Pointer> op{image,ip,ins,v,p.regs};
+    const auto address=[&](const auto &arg,auto absolute) -> Pointer {
+        return op.address(arg,absolute ? Pointer{Global,*absolute} : Pointer{});
     };
-    if (ins.operand_count_visible==2 && v[0].size==64) {
-        if (m==ZYDIS_MNEMONIC_LEA) values[0]=address(image,p,ip,ins,v[1]);
-        else if (m==ZYDIS_MNEMONIC_MOV) values[0]=source(v[1]);
-        else if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) &&
-                 v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-            const auto n=v[1].imm.value.s;
-            if (n<INT32_MIN || n>INT32_MAX) return false;
-            values[0]=p.reg(v[0].reg.value).add(m==ZYDIS_MNEMONIC_SUB ? -n : n);
-        } else if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) {
-            const auto a=source(v[0]),b=source(v[1]);
-            if (a.space==Stack || a.space==Global) {
-                if (a.space==b.space && m==ZYDIS_MNEMONIC_CMP) p.zero=a==b;
-                if (a==b && m==ZYDIS_MNEMONIC_TEST) p.zero=false;
-            }
+    auto load=[&](const auto &src,auto absolute) -> DispatchStep<Pointer>::Pair {
+        auto at=address(src,absolute);
+        if (m==ZYDIS_MNEMONIC_LEA) return {at};
+        DispatchStep<Pointer>::Pair result{};
+        for (unsigned i=0;i<result.size() && src.size>=64*(i+1);++i,at=at.add(8)) {
+            if (at.space==Global && at.offset>0 && at.offset<=UINT32_MAX)
+                if (const auto ptr=slots.mapped(static_cast<std::uint32_t>(at.offset))) result[i]={Global,*ptr};
+            if (!result[i].space) result[i]=p.load(at);
+        }
+        return result;
+    };
+    if ((m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) && ins.operand_count_visible==2 && v[0].size==64) {
+        const auto a=op.read(v[0],load)[0],b=op.read(v[1],load)[0];
+        if (a.space==Stack || a.space==Global) {
+            if (a.space==b.space && m==ZYDIS_MNEMONIC_CMP) p.zero=a==b;
+            if (a==b && m==ZYDIS_MNEMONIC_TEST) p.zero=false;
         }
     }
-    for (unsigned n=0;n<2;++n)
-        if (auto from=callback_lane(ins,n)) values[n]=source(lane_operand(v,*from),from->lane);
-    if (resets_callback_lanes(m)) std::fill(p.regs.begin()+16,p.regs.end(),Pointer{});
-    for (unsigned i=0;i<ins.operand_count;++i) {
-        const auto &op=v[i];
-        if (op.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-        const auto at=address(image,p,ip,ins,op);
+    op.apply(load,[&](unsigned i,const auto &dst,const auto &values) {
+        const auto at=address(dst,static_address(image,ip,ins,dst));
         if (at.space!=Stack) p.forwarding=false;
-        if (ins.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE)) {
+        if (ins.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE))
             p.invalidate({},0);
-        } else if (!i && op.size==128) {
+        else if (!i && dst.size==128) {
             p.store(slots,at,8,values[0]);
             p.store(slots,at.add(8),8,values[1]);
-        } else p.store(slots,at,op.size/8,i ? Pointer{} : values[0]);
-    }
-    for (unsigned i=0;i<ins.operand_count;++i) {
-        const auto &op=v[i];
-        if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-        const auto id=callback_register(op.reg.value);
-        if (id==48) continue;
-        p.regs[id]=i ? Pointer{} : values[0];
-        if (id>=16) p.regs[id+1]=i ? Pointer{} : values[1];
-    }
+        } else p.store(slots,at,dst.size/8,i ? Pointer{} : values[0]);
+    },op.adjusted());
     if (p.regs[4].space!=Stack || p.regs[4].offset>0 || p.regs[4].offset<-(1<<20)) return false;
     if (sp.offset<p.regs[4].offset) p.invalidate(sp,static_cast<unsigned>(p.regs[4].offset-sp.offset));
     return true;

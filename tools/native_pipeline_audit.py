@@ -378,7 +378,19 @@ def joint_consumers(data):
                "InstallSources trace{image,slots,catalog,fn.first,fn.second,fuel}",
                "transfer_walk<TransferView::Fallthrough>(image,entry,end,dispatch_inputs(),*this)",
                "op.apply(load,", "ip-entry>=1024 || !fuel", "guards.push_back(", "stores.push_back(")
-    if ("callback-outputs" in shared and "struct FactoryTrace {" not in targets
+    joined_stores = True
+    # The full factory path and caller-side installation share dispatch
+    # transfers. Both object writers must use the same overlap rule.
+    if "struct DispatchStore {" in registers:
+        factory_code = data.get(filename("factory"), "")
+        lane_uses = ("struct DispatchStep {", "callback_lane(ins,i)", "regs[i]=!j && dst.size>=64",
+                     "regs[i+1]=!j && dst.size>=128", "read(lane_operand(v,*from),load)", "store(j,v[j],value)",
+                     "std::min(2u,bytes/8)", "address.off==DispatchValue::unknown")
+        joined_stores = (all(w in factory_code for w in ("DispatchStep<Pointer> op{", "op.apply(load,", "op.adjusted()"))
+                and "callback_lane(" not in factory_code and "Pointer address(" not in factory_code
+                and "dispatch_store(op,Value::Pointer,j,dst,value)" in targets and "w.overlaps(s.base,s.off)" in targets
+                and "dispatch_store(op,Value::Object,j,dst,value)" in stores and "after.write.overlaps(w.base,at)" in stores)
+    if (joined_stores and "callback-outputs" in shared and "struct FactoryTrace {" not in targets
             and "for (auto pc=entry;pc<end && pc-entry<1024 && fuel;)" not in targets
             and all(w in targets for w in factory) and targets.count("trace.collect();") >= 2
             and all(w in registers for w in lane_uses) and "trace(entry,state,nullptr)" in walk):

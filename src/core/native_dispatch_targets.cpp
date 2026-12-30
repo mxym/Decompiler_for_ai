@@ -1734,25 +1734,25 @@ struct InstallSources {
     bool step(std::uint32_t pc,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,DispatchRegisters &regs) {
         const auto m=ins.mnemonic;
         const auto next=pc+ins.length;
-        DispatchStep op{image,pc,ins,v,regs};
+        DispatchStep<> op{image,pc,ins,v,regs};
         auto load=[&](const auto &src,auto a) -> DispatchPair {
             if (ins.address_width!=64) return {};
-            if (a) {
-                if (m==ZYDIS_MNEMONIC_LEA) return {literal(*a)};
-                if (std::binary_search(catalog.relocated.begin(),catalog.relocated.end(),*a))
-                    if (const auto ptr=slots.mapped(*a)) return {literal(*ptr)};
-                return {};
+            if (m==ZYDIS_MNEMONIC_LEA) return {a ? literal(*a) : op.relative(src,Value::Pointer)};
+            DispatchPair pair{};
+            for (unsigned i=0;i<pair.size() && src.size>=64*(i+1);++i) {
+                if (a) {
+                    const auto at=*a+i*8;
+                    if (at>=*a && std::binary_search(catalog.relocated.begin(),catalog.relocated.end(),at))
+                        if (const auto ptr=slots.mapped(at)) pair[i]=literal(*ptr);
+                } else {
+                    const auto addr=op.address(src).add(i*8);
+                    if (addr.kind!=Value::Pointer || addr.off<0) continue;
+                    loads.push_back(addr);
+                    pair[i]={static_cast<std::uint32_t>(loads.size()-1),Value::Pointer};
+                }
             }
-            const auto addr=op.address(src);
-            if (m==ZYDIS_MNEMONIC_LEA || addr.kind!=Value::Pointer) return {addr};
-            loads.push_back(addr);
-            return {Value{static_cast<std::uint32_t>(loads.size()-1),Value::Pointer}};
+            return pair;
         };
-        Value adjusted;
-        if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && ins.operand_count_visible==2 &&
-            v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].size==64 &&
-            v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].size<=32)
-            adjusted=op.read(v[0],load)[0].shifted(m==ZYDIS_MNEMONIC_ADD ? v[1].imm.value.s : -v[1].imm.value.s);
         if (m==ZYDIS_MNEMONIC_CMP && ins.operand_count_visible==2 && v[0].size==64 && next<end) {
             ZydisDecodedInstruction branch;
             if (intel_decoder().read(image.at(next,true),branch,nullptr) && branch.length<=end-next &&
@@ -1762,26 +1762,23 @@ struct InstallSources {
                 if (a.kind==Value::Pointer && !a.off && b.kind==Value::Code) {
                     const auto slot=loads[a.id],object=loads[slot.id];
                     if (object.id && !(slot.off&7) && slot.off<32768)
-                        guards.push_back({object.id,object.off,slot.off,b.id});
+                        guards.push_back({object.id,unsigned(object.off),unsigned(slot.off),b.id});
                 }
             }
         }
         op.apply(load,[&](unsigned j,const auto &dst,const DispatchPair &value) {
-            const auto a=op.address(dst);
-            if (a.kind!=Value::Pointer) {
-                const auto base=callback_register(dst.mem.base);
-                if (base<16 && regs[base].kind==Value::Pointer)
-                    std::erase_if(stores,[&](const Store &s){return s.base==regs[base].id;});
-                return;
+            const auto w=dispatch_store(op,Value::Pointer,j,dst,value);
+            if (!w) return;
+            std::erase_if(stores,[&](const Store &s){return w.overlaps(s.base,s.off);});
+            if (w.start&7) return;
+            for (unsigned i=0;i<w.count();++i) {
+                const auto at=w.start+i*8;
+                const auto val=w.lanes[i];
+                if (at>=0 && at<=(1<<20) && (val.kind==Value::TableAddress ||
+                    (val.kind==Value::Pointer && val.off>0 && !(val.off&7))))
+                    stores.push_back({pc,w.base,static_cast<std::uint32_t>(at),val});
             }
-            std::erase_if(stores,[&](const Store &s) {
-                return s.base==a.id && a.off<s.off+8 && s.off<a.off+(dst.size+7u)/8;
-            });
-            const auto val=value[0];
-            if (!j && dst.size>=64 && !(a.off&7) &&
-                (val.kind==Value::TableAddress || (val.kind==Value::Pointer && val.off && !(val.off&7))))
-                stores.push_back({pc,a.id,a.off,val});
-        },adjusted);
+        },op.adjusted());
         return true;
     }
     void collect() {
@@ -1823,10 +1820,10 @@ void index_installs(const Image &image,FilePointers &slots,const Image::Dispatch
                     if (method.owner.empty() || method.free) continue;
                     const auto meta=catalog.names.find({method.microsoft,method.owner});
                     if (meta!=catalog.names.end() && meta->second)
-                        links.push_back({root.value.id,s.off,s.ip,value.off,meta->second,0,0});
+                        links.push_back({root.value.id,s.off,s.ip,unsigned(value.off),meta->second,0,0});
                 } else {
-                    for (const auto &g:trace.guards) if (g.base==value.id && g.off==value.off)
-                        links.push_back({root.value.id,s.off,s.ip,value.off,0,g.slot,g.code});
+                    for (const auto &g:trace.guards) if (g.base==value.id && g.off==unsigned(value.off))
+                        links.push_back({root.value.id,s.off,s.ip,unsigned(value.off),0,g.slot,g.code});
                 }
             }
         }
