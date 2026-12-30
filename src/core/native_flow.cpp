@@ -2891,10 +2891,70 @@ NativeAnswer stack_evidence(const FlowAnalysis &g,const Image &image,std::uint32
     return result;
 }
 
+// A read can share all or part of a previously shown set of stores.
+// These indices refer only to rows in this answer. Finish every input
+// proof and charge it before compacting the display, including on a hit.
+struct StoreGroups {
+    struct Shown {
+        const OriginScan::StackRead *read;
+        unsigned ordinal,count;
+        std::size_t row,raw;
+    };
+    std::unordered_map<std::uint32_t,Shown> shown;
+    void render(const NativeAnswer &out,const OriginScan::StackRead &read,std::span<const std::size_t> raw,
+                std::vector<NativeLine> &rows,bool wide,std::string &note) {
+        // A stack proof normalizes writes by address. Distinct byte
+        // ranges of a wider store must still keep their own labels.
+        const auto count=static_cast<unsigned>(rows.size());
+        std::vector<std::uint32_t> shared;
+        std::size_t used=0;
+        for (unsigned i=0;i<count;++i) {
+            auto &row=rows[i];
+            const auto [it,fresh]=shown.try_emplace(row.rva,Shown{&read,i,count,out.lines.size()+used,raw[i]});
+            const auto &saved=it->second;
+            if (wide && !fresh && saved.row<out.lines.size() && saved.raw==raw[i] &&
+                saved.read->bits==read.bits && saved.read->byte==read.byte && saved.read->vector_load==read.vector_load) {
+                const auto &old=out.lines[saved.row];
+                if (old.reader_entry==row.reader_entry && old.needs_array_bounds==row.needs_array_bounds &&
+                    (old.text==row.text || (raw[i]==row.text.size() && old.text.starts_with(row.text)))) {
+                    shared.push_back(row.rva);
+                    continue;
+                }
+            }
+            if (used!=i) rows[used]=std::move(row);
+            ++used;
+        }
+        rows.resize(used);
+        if (!wide) return;
+        if (!used && !shared.empty()) {
+            const auto &base=shown.at(shared.front());
+            unsigned index=base.ordinal;
+            for (auto rva:shared) {
+                const auto &link=shown.at(rva);
+                if (link.read!=base.read || link.ordinal!=index) break;
+                ++index;
+            }
+            const auto previous=out.lines[base.read->row].rva;
+            if (previous!=out.lines[read.row].rva && index-base.ordinal==count && index==base.count) {
+                note+=base.ordinal ? " ; last "+std::to_string(count)+" stores of " : " ; same stores as ";
+                note+="+0x"+hex_rva(previous);
+                return;
+            }
+        }
+        note+=" ; "+std::to_string(count)+" possible stores";
+        if (!shared.empty()) {
+            note+=used ? " incl " : " ";
+            for (auto rva:shared) note+="+0x"+hex_rva(rva)+",";
+            note.pop_back();
+        }
+    }
+};
+
 void joined_stack(const FlowAnalysis &g,const Image &image,std::uint32_t entry,std::span<DeferredLoad> loads,
                   NativeAnswer &out,unsigned limit,bool missing_base) {
     auto work=StackWork::for_origin(g);
     unsigned room=8;
+    StoreGroups groups;
     bool unresolved=false;
     for (auto &load:loads) {
         const auto &read=load.read;
@@ -2924,8 +2984,7 @@ void joined_stack(const FlowAnalysis &g,const Image &image,std::uint32_t entry,s
         // reaching store in RVA order. Pagination is applied to the final
         // answer, and the small display budget only limits prior inputs.
         const bool wide=load.links.empty() && source->stores.size()>room;
-        if (wide) note+=" ; "+std::to_string(source->stores.size())+" possible stores";
-        else for (const auto &store:source->stores) {
+        if (!wide) for (const auto &store:source->stores) {
             note+=note.empty() ? (source->stores.size()==1 ? " ; stack from " : " ; possible stores ") : ", ";
             note+="+0x"+hex_rva(store.line.rva);
         }
@@ -2940,7 +2999,11 @@ void joined_stack(const FlowAnalysis &g,const Image &image,std::uint32_t entry,s
         // A deeper input chain must never crowd another possible store
         // out of the answer. Keep the complete set of stores together.
         std::vector<NativeLine> inputs;
+        const bool track=loads.size()>1 && load.links.empty();
+        std::vector<std::size_t> raw;
+        if (track) raw.reserve(source->stores.size());
         for (auto &store:source->stores) {
+            if (track) raw.push_back(store.line.text.size());
             if (wide) {
                 if (!store.literal) {
                     auto copy=store;
@@ -2955,6 +3018,8 @@ void joined_stack(const FlowAnalysis &g,const Image &image,std::uint32_t entry,s
             }
         }
         if (!wide && (extra.size()>room || out.lines.size()+extra.size()>limit)) continue;
+        if (track && raw.size()==extra.size()) groups.render(out,read,raw,extra,wide,note);
+        else if (wide) note+=" ; "+std::to_string(source->stores.size())+" possible stores";
         for (auto &input:inputs) {
             add(input);
             if (extra.size()>room || out.lines.size()+extra.size()>limit) {
@@ -4533,7 +4598,21 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
         if (missing_base) loads.front().assumptions.merge(source.assumptions);
         result.scope=std::move(extra.scope);
         source.assumptions.note(result,image);
+        // A loop update may already be the last local definition and
+        // reach itself through a back edge. Keep both roles on one row.
+        // Do not shift a deferred load's index or fold a candidate.
+        const auto local=result.lines.size();
+        const bool loop=local && loads.empty() && g.cfg->may_repeat && !g.code.overlapping &&
+            source.candidate_from==UINT32_MAX && std::ranges::find(prefix.path(),result.lines.back().rva)!=prefix.path().end();
         for (auto &row : extra.lines) {
+            if (loop && result.lines[local-1].rva==row.rva) {
+                auto &prior=result.lines[local-1];
+                if (prior.reader_entry==row.reader_entry && prior.text==row.text &&
+                    prior.needs_array_bounds==row.needs_array_bounds) {
+                    prior.text+=" [loop-carried]";
+                    continue;
+                }
+            }
             if (result.lines.size()>=limit) { result.limited=true; break; }
             result.lines.push_back(std::move(row));
         }

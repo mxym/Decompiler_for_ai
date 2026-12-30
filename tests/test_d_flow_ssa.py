@@ -20,6 +20,48 @@ def fixture(path, code):
     return 0x1000 + len(body) - 1
 
 
+def shared_definitions(exe, path):
+    # A conditional initial value prevents a closed induction formula.
+    # The same physical update reaches the use and the next iteration.
+    pc = fixture(path, "89c8 410f42c1 01c0 85d2 75fa")
+    query = f"origin {pc:x},eax"
+    full, head, tail = session(exe, path, query, query + " 1", "next")
+    assert [row["rva"] for row in full["lines"]] == [0x1006, 0x1002], full
+    assert text(full)[0] == "add eax, eax [loop-carried]" and "unresolved" in full["scope"], full
+    assert head["lines"] + tail["lines"] == full["lines"], full
+
+    # Two reads reach the same ordered stores. An optional bypass makes
+    # the second set a proper suffix. A different byte lane stays distinct.
+    init = bytes.fromhex("c7442420 00000000")
+    for i in range(1, 11):
+        init += bytes.fromhex("f7c2") + struct.pack("<I", 1 << i)
+        init += bytes.fromhex("7408 c7442420") + struct.pack("<I", i)
+    for bypass, byte in ((False, False), (True, False), (False, True)):
+        code = bytes.fromhex("4883ec28")
+        if bypass:
+            code += bytes.fromhex("4585c0 750d c7442420 ffffffff e9") + struct.pack("<i", len(init)+4)
+        code += init + bytes.fromhex("85c9 7406")
+        first = 0x1000 + len(code)
+        code += bytes.fromhex("8b442420 eb05 0fb6442421" if byte else "8b442420 eb04 8b442420")
+        pc = fixture(path, code.hex() + "4883c428") - 4
+        query = f"origin {pc:x},eax"
+        for compact in (False, True):
+            full, page, rest, warm = session(
+                exe, path, query+" 128", query+" 12", "next", query+" 128", compact=compact)
+            assert full["lines"] == page["lines"] + rest["lines"] == warm["lines"], full
+            assert not rest["limited"] and not full["limited"], rest
+            other = text(full)[1]
+            if byte:
+                assert "11 possible stores" in other and len(full["lines"]) == 24, full
+            else:
+                label = "last 11 stores of" if bypass else "same stores as"
+                assert other.endswith(f"{label} +0x{first:x}"), full
+                assert len(full["lines"]) == (14 if bypass else 13), full
+                writers = [r["rva"] for r in full["lines"][2:]]
+                assert writers == sorted(set(writers)), full
+
+
+
 def check(exe, path):
     pe = path.suffix == ".dll"
     first = "Win64 arg1" if pe else "SysV integer arg4"
@@ -1475,6 +1517,7 @@ def returned_values(exe, path):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
+        shared_definitions(Path(sys.argv[1]).resolve(), Path(temp) / "shared.dll")
         qualified_frames(Path(sys.argv[1]).resolve(), Path(temp) / "frames.dll")
         protected_arguments(Path(sys.argv[1]).resolve(), Path(temp) / "protected.dll")
         conditional_saves(Path(sys.argv[1]).resolve(), Path(temp) / "conditional-save.dll")
