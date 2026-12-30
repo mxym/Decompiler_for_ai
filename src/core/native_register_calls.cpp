@@ -258,6 +258,7 @@ WinRegisterUse WinEntryReads::register_inputs(const Image &image,std::uint32_t t
     if (trial) use.bits=trial.bits;
     else std::copy_n(in.bits.begin(),4,use.bits.begin());
     if (!proof.resolve(r,&request)) return {};
+    if (!symbol.layout && (use.relayed&in.deferred_moves)) return {};
     const auto extension=proof.extension,routed=proof.routed;
     const auto all=(1u<<use.count)-1;
     for (unsigned i=0;i<use.count;++i) if (!use.bits[i]) return {};

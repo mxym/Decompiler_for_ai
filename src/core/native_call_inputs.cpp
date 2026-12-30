@@ -3845,7 +3845,9 @@ struct InputTransfer : InputConclusion {
             local.active=budget.active;
             const auto proof=inspect(image,target,local,depth+1);
             late_work=local.instructions;
-            partial.limited=proof.limited || !late_work;
+            // A bridge may spend its only target on itself. Residual
+            // instruction credit says nothing about its descendants.
+            partial.limited=proof.limited || !late_work || local.dependencies;
             const auto &args=proof.inputs;
             if (!local.cycles && args.resolved && !args.bounded_body &&
                 !args.required && !args.unresolved && !args.encoded) return proof;
@@ -6505,6 +6507,12 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     // it, a normal return on the other arm can re-admit the same prefix.
     if (!depth && !image.sysv_abi() && !layout && probe.computed_exit && probe.unknown_jump)
         result.inputs.open_dispatch=true;
+    if (!depth && !probe.deferred_inputs.empty() && !result.inputs.resolved)
+        for (const auto &move:probe.deferred_inputs) {
+            const auto i=win64_abi.ordinal(move.source);
+            if (i>=0 && !probe.reads[move.source])
+                result.inputs.deferred_moves|=static_cast<std::uint8_t>(1u<<i);
+        }
     if (result.inputs.stack_conflict) return result;
     if (probe.unsupported_vectors) return {CallInputs{.unsupported_vectors=true}};
     if (probe.reused_slot_vectors) {

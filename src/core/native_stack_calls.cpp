@@ -3322,6 +3322,8 @@ struct WinStackCalls::Index {
             reads=win64_unframed_return(image,target,register_work);
         const auto transfers=reads.through;
         win64_forwarded_reads(image,reads,forward_work);
+        if (layout.deferred_moves)
+            win64_integer_consumers(image,reads,layout.deferred_moves,forward_work,WinConsumer::Observed);
         // A separate tail can expose its own homes. It cannot erase
         // an explicit closed chain on another arm. Drop only *extra*
         // GPR positions that are untouched at this level and verified

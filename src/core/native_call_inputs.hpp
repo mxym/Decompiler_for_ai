@@ -163,6 +163,9 @@ struct CallInputs {
     bool stack_conflict=false;
     // A computed exit may hide unvisited code that consumes more inputs.
     bool open_dispatch=false;
+    // Ordinals moved to a child whose own transfer was cut short.
+    // Consistent caller setups alone cannot certify these copies.
+    std::uint8_t deferred_moves=0;
     // Bits 0 and 1 record XMM4 and XMM5 stores into the matching,
     // already consumed argument slots. These are visible side effects.
     std::uint8_t reused_slot_vectors=0;
