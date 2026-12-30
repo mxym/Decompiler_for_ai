@@ -1012,6 +1012,46 @@ def prefix_with_spill(exe, path):
     assert "rsi=call(" not in row and "mem32[rsp+48]=11" in row, row
 
 
+def local_object_boundary(exe, path):
+    # A write at the start of a local object looks like another
+    # argument. An independent target and two other owners must
+    # confirm the observed input range.
+    store = B("4889442428")
+    link = B("488d442428 4889442438")
+    unknown = B("4c8b1f 41804b0b01")
+    regs = B("4889f9")+REGS[3:]
+    def check(prefix, post=b"", *, peers=2, gap=b"", target=LEAF, competing=False):
+        callers = [prefix+FIFTH+gap+regs]+[FIFTH+REGS]*peers
+        if competing:
+            callers.append(FIFTH+SIXTH+REGS)
+        return view(exe, path, target, callers, after=post)[0]
+
+    good = store+link+unknown
+    for known in (good, store+fork(link, link)+unknown):
+        assert "mem32[rsp+32]=7)" in check(known)
+    for bad in (store+unknown, store+fork(link)+unknown, store+link+unknown+SIXTH,
+                store+link+SIXTH+unknown, store+link+B("c644242b00")+unknown,
+                store+B("488d442428 4889442428")+unknown, store+link+B("c704dc05000000")):
+        row = check(bad)
+        assert NAME not in row, row
+    assert NAME not in check(good, gap=unknown)
+    assert NAME not in check(good, competing=True)
+    for peers in (0, 1):
+        assert NAME not in check(good, peers=peers)
+
+    # A returned element is stored through the live base of a local
+    # array. Never exclude a fixed competing assignment or a volatile
+    # post-call address. The contents of the array remain unknown.
+    base = B("488d5c2428 31f6 48890cf3 89fe 48890cf3")
+    store_result = B("488904f3")
+    assert "mem32[rsp+32]=7)" in check(base, store_result)
+    for post in (b"", B("488904f7"), B("488904cb"), B("488914f3")):
+        assert NAME not in check(base, post)
+    assert NAME not in check(SIXTH+base, store_result)
+    assert NAME not in check(base, store_result, peers=1)
+    assert NAME not in check(base, store_result, competing=True)
+
+
 def full_store_width(exe, path):
     # A qword was passed in a stack slot. The original register
     # was reused and the receiver tests only the low dword.
@@ -1104,7 +1144,7 @@ def wide_and_windowed(exe, path):
 def main(exe):
     with tempfile.TemporaryDirectory() as tmp:
         for test in (addresses, joins, overlap, local_ranges, sources, ordinals, entries, folded_setup,
-                     joined_submissions, selected_inputs, prefix_with_spill, agreement, exits,
+                     joined_submissions, selected_inputs, prefix_with_spill, local_object_boundary, agreement, exits,
                      fixed_writes, consumed_lanes,
                      vector_sources, output_copies,
                      entry_allocations, recursive_sources, shared_byte_routes, alias_rows, masked_rows,

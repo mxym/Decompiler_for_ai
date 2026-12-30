@@ -187,19 +187,26 @@ struct Slot {
     bool possible:1=false,used:1=false,mixed:1=false,aliased:1=false,forwarded:1=false,scalar:1=false,same_input:1=false;
     // Different instructions can submit the same width on all paths.
     bool staged:1=false;
+    // Address used as a frame object since the last setup boundary.
+    // This is a historical use, never a surviving pointer or value.
+    bool referenced:1=false,fixed_write:1=false;
     bool operator==(const Slot &) const = default;
     bool matches(unsigned width) const {return bits==width && !mixed && !used && !aliased;}
     bool exact(unsigned width) const {return writer && matches(width);}
     bool submitted(unsigned width) const {return staged && matches(width);}
 
     void clobber(bool low=false) {
-        const bool prior=possible,alias=aliased;
+        const bool prior=possible,alias=aliased,object=referenced,fixed=fixed_write;
         *this={};
         possible=prior || low;
         aliased=alias || low;
+        referenced=object && !low;
+        fixed_write=fixed || low;
     }
     void merge(const Slot &other) {
         staged&=other.staged;
+        referenced&=other.referenced;
+        fixed_write|=other.fixed_write;
         possible|=other.possible;
         aliased|=other.aliased;
         forwarded&=other.forwarded;
@@ -768,7 +775,8 @@ struct State {
             frame_limit=offset(frame_limit,-delta);
             for (auto &s:stack) {
                 s.pointer=offset(s.pointer,-delta);
-                s.staged=false;
+                s.staged=s.referenced=false;
+                s.fixed_write|=s.possible;
             }
             for (auto &a:address) a=offset(a,-delta);
             address[4]=0;
@@ -914,6 +922,8 @@ void State::stack_access(U32 ip,const Ins &ins,const Operand *ops,bool named,uns
     for (unsigned i=low;i<high;++i) {
         auto &s=stack[i];
         if (write) {
+            s.referenced=false;
+            s.fixed_write|=v.mem.index==ZYDIS_REGISTER_NONE;
             if (read && !fixed) s.used=true;
             if (at>int(8*i)) {
                 s.same_input=false;
@@ -942,7 +952,9 @@ void State::stack_access(U32 ip,const Ins &ins,const Operand *ops,bool named,uns
             }
             const bool competing=frame_store && s.bits && s.bits!=v.size;
             const bool initial=!s.possible && !s.mixed && !s.aliased;
+            const bool fixed_write=s.fixed_write;
             s={};
+            s.fixed_write=fixed_write;
             s.possible=true;
             s.used=read && !fixed;
             // Only a store through an alias can contradict the direct
@@ -1531,6 +1543,15 @@ void State::step(const Image &image,const FlowInstruction &flow,const FunctionOp
         if (register_source && !stored) relayed_address=true;
         const auto id=gpr_number(from.reg.value);
         if (id>=0 && from.size==64 && address[id]!=outside) {
+            const auto point=address[id];
+            if (point>=int(first) && point<int(limit) && !(point%8) && !named &&
+                m==ZYDIS_MNEMONIC_MOV && to.size==64 && ins.address_width==64 &&
+                to.mem.base==ZYDIS_REGISTER_RSP && to.mem.index==ZYDIS_REGISTER_NONE &&
+                to.mem.disp.value>=point+8 && to.mem.disp.value<=int(room)-8 &&
+                !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) {
+                auto &object=stack[point/8];
+                if (object.submitted(64)) object.referenced=true;
+            }
             locals.touch(room,address[id]);
             escaped=true;
         }
@@ -3962,6 +3983,39 @@ struct WinStackCalls::Index {
         return reloaded;
     }
 
+    // Independent evidence that the first unassigned slot starts
+    // a frame object. No byte value or array bound is inferred.
+    bool object_boundary(const Image &image,const FunctionCode &code,U32 pc,const State &s,unsigned n) {
+        const auto &v=s.argument(n);
+        const auto start=first+8*n;
+        if (v.bits || v.writer || v.used || s.room<start+8 ||
+            std::countr_zero(snapshot->locals.exposed)!=int(n)) return false;
+        for (unsigned i=n+1;i<slots;++i) if (s.argument(i).staged) return false;
+        if (v.referenced && !v.mixed && !v.aliased && !s.unknown_submission) return true;
+        // The same nonvolatile base that bounded an indexed write
+        // in the caller is used to store this call's machine result.
+        if (!v.aliased || v.fixed_write || s.clobber_from!=int(start) || !extra_work) return false;
+        const auto site=code.ops.find(pc);
+        if (site==code.ops.end()) return false;
+        const auto row=std::next(site);
+        if (row==code.ops.end() || row->first-pc!=site->second.ins.length || row->second.incoming ||
+            row->second.non_branch_entry || row->second.remote_label || row->second.indirect_entry) return false;
+        --extra_work;
+        const auto op=micro_op(image,code,row->first,row->second);
+        if (!op || op.ins->mnemonic!=ZYDIS_MNEMONIC_MOV || op.ins->operand_count_visible!=2 ||
+            op.ins->address_width!=64 || (op.ins->attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)))
+            return false;
+        const auto &dst=op.operands[0],&src=op.operands[1];
+        if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.disp.value ||
+            src.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(src.reg.value)!=0 || src.size<32) return false;
+        if (dst.mem.index!=ZYDIS_REGISTER_NONE) {
+            const auto id=gpr_number(dst.mem.index);
+            if (id<0 || !win64_nonvolatile_gpr(dst.mem.index) || !(s.zero_extended&(1u<<id))) return false;
+        }
+        const auto base=gpr_number(dst.mem.base);
+        return base>=0 && base!=4 && win64_nonvolatile_gpr(dst.mem.base) && s.address[base]==int(start);
+    }
+
     bool saved_submission(const Image &image,const FunctionCode &code,U32 target,U32 entry,U32 pc,
                           const State &s,const CallInputs &layout,const WinEntryReads &audit,Binding &binding) {
         const auto &use=binding.use;
@@ -3969,7 +4023,7 @@ struct WinStackCalls::Index {
             !use.count || use.count>=slots || use.open || use.declared || use.physical || use.untyped ||
             use.gaps || use.vectors || use.floating || use.setters || use.relayed || use.check_return ||
             layout.encoded || layout.required || layout.unsupported_vectors || !audit.complete ||
-            !audit.independent_return || audit.self_call || audit.escaped || audit.indexed ||
+            audit.self_call || audit.escaped || audit.indexed ||
             audit.bytes!=audit.needed || !code.local_dispatch_closed() ||
             !s.closed || s.skew || s.unbounded_store || s.duplicates ||
             s.common!=15 || s.recent!=15 || s.continuous!=15 || !s.argument(use.count).possible ||
@@ -3982,12 +4036,15 @@ struct WinStackCalls::Index {
         }
         Binding proof=binding;
         const bool split=!s.argument(use.count).writer;
-        if (!audit.observed_positions(use,split ? 15 : 0) ||
-            (split && s.clobber_from!=outside && s.clobber_from<int(first+8*use.count))) return false;
+        const bool object=split && !audit.untraced && !audit.registers_only && !audit.terminated &&
+            audit.normal && audit.initial==audit.bytes && (audit.independent_return || audit.scalar_result) &&
+            object_boundary(image,code,pc,s,use.count);
+        if ((!audit.independent_return && !object) || !audit.observed_positions(use,split ? 15 : 0) ||
+            (split && !object && s.clobber_from!=outside && s.clobber_from<int(first+8*use.count))) return false;
         if (!proof.match_inputs(s,layout) || !proof.prepared(s) || proof.holes || proof.missing ||
             proof.stale_bank || proof.shifted || proof.open_tail) return false;
-        // A non-unique trailing writer leaves the extent open. Independent
-        // incoming reads still corroborate every displayed physical setting.
+        // A non-unique writer without an independent frame role
+        // leaves the extent open. Verify every reaching store again.
         if (split) {
             const auto &cfg=function_cfg(image,code);
             const auto at=cfg.index_at(pc);
@@ -4027,8 +4084,8 @@ struct WinStackCalls::Index {
         other.required=15;
         bool longer=false;
         if (!accepts(image,target,entry,other,use.count,true,longer)) return false;
-        proof.restores_next=!split;
-        proof.use.physical=split;
+        proof.restores_next=!split || object;
+        proof.use.physical=!proof.restores_next;
         binding=proof;
         return true;
     }
