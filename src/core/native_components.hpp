@@ -54,7 +54,9 @@ bool visit_components(Id root,Mark mark,Next next,Close close,std::vector<Id> *p
             member.active=false;
             member.low=m.low;
         } while (open[first]!=id);
-        if (!close(std::span<const Id>(open).subspan(first),m.low)) return false;
+        // These IDs leave the stack on return. A closer may reuse their
+        // slots as scratch until it returns, after all marks are final.
+        if (!close(std::span<Id>(open).subspan(first),m.low)) return false;
         open.resize(first);
     }
     return true;

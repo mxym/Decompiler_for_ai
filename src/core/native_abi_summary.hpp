@@ -108,7 +108,8 @@ bool abi_work(Rows &rows,Visit visit,Later later=nullptr,std::size_t first=0) {
         while (!rows.empty()) {
             std::pop_heap(rows.begin(),rows.end(),later);
             auto node=rows.back();
-            rows.pop_back();
+            if constexpr (requires {rows.pop_back();}) rows.pop_back();
+            else rows=rows.first(rows.size()-1);
             if (!visit(node)) return false;
         }
     }
@@ -124,14 +125,13 @@ bool abi_work(Rows &rows,Visit visit,Later later=nullptr,std::size_t first=0) {
 template<class Node,class Update,class Later=std::nullptr_t>
 bool solve_abi(Node &root,AbiBudget &work,Update update,Later later=nullptr) {
     constexpr bool ordered=!std::is_same_v<Later,std::nullptr_t>;
-    std::vector<Node *> pending;
     const auto edge=[&](Node *n,std::size_t &i,Node *&child) {
         if (i==n->dependencies.size()) return NextEdge::Done;
         if (!work.spend()) return NextEdge::Exhausted;
         child=n->dependencies[i++];
         return NextEdge::Visit;
     };
-    const auto solve=[&](std::span<Node *const> members,unsigned component) {
+    const auto solve=[&](std::span<Node *> members,unsigned component) {
         auto &n=*members.front();
         const bool cyclic=members.size()>1 || std::ranges::find(n.dependencies,&n)!=n.dependencies.end();
         if (!cyclic) {
@@ -139,7 +139,8 @@ bool solve_abi(Node &root,AbiBudget &work,Update update,Later later=nullptr) {
             update(n);
             return true;
         }
-        pending.assign(members.rbegin(),members.rend());
+        std::ranges::reverse(members);
+        auto pending=members;
         for (auto *node:pending) node->queued=true;
         // Each member can be queued only once at a time. A FIFO visit
         // takes the pointer by value, so its slot can be reused even
@@ -155,7 +156,8 @@ bool solve_abi(Node &root,AbiBudget &work,Update update,Later later=nullptr) {
                 if (user->scc.active || user->scc.low!=component || user->queued) continue;
                 user->queued=true;
                 if constexpr (ordered) {
-                    pending.push_back(user);
+                    pending=members.first(pending.size()+1);
+                    pending.back()=user;
                     std::push_heap(pending.begin(),pending.end(),later);
                 } else {
                     pending[write]=user;
