@@ -4096,22 +4096,24 @@ std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32
     const auto end=first+std::min<std::size_t>(limit,count-first);
     out.limited=end<count;
     xref::FilePointers pointers(state->image);
+    DispatchPreview alias;
+    if (table && first<end) xref::case_input(state->image,range,code,*table,alias);
+    const auto &input=!table && slots && slots->preview.count ? slots->preview : alias;
     for (auto i=first;i<end;++i) {
         auto index=static_cast<std::uint32_t>(i);
         std::optional<std::uint32_t> dest;
         std::string detail;
         if (table) dest=table->targets[i];
-        else if (slots && slots->preview.count) {
+        else if (slots && slots->preview.count)
             dest=xref::conditional_target(state->image,pointers,slots->function,slots->base,code.ops,index);
-            if (slots->preview.input)
-                detail=" ; "+std::string(slots->preview.input)+"=0x"+hex_rva(slots->preview.bias+i);
-            if (slots->preview.remapped==static_cast<int>(index))
-                detail+=" ; input remapped to index "+std::to_string(slots->preview.replacement);
-        } else if (bytes!=code.byte_tables.end()) dest=pointers.get(bytes->second.base+index*8);
+        else if (bytes!=code.byte_tables.end()) dest=pointers.get(bytes->second.base+index*8);
         else if (slots) {
             index=slots->selected[i].first;
             dest=slots->selected[i].second;
         }
+        if (input.input) detail=" ; "+std::string(input.input)+"=0x"+hex_rva(input.bias+i);
+        if (input.remapped==static_cast<int>(index))
+            detail+=" ; input remapped to index "+std::to_string(input.replacement);
         if (dest) out.lines.push_back({.rva=*dest,.text="["+std::to_string(index)+"]"+detail,
                                        .state_value=index});
     }

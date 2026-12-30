@@ -2205,19 +2205,17 @@ std::string initial_transfer(const Image &image,FilePointers &slots,const Transf
 // A fall-through instruction is usable only when there is no other
 // entry at the join, including calls and recovered indirect edges.
 using OpIter=std::span<const FlowInstruction>::iterator;
-bool previous_selector(const Image &image,FunctionRegions::Span function,const TransferPaths &paths,
+bool previous_selector(const Image &image,FunctionRegions::Span function,const auto &entry,
                        OpIter &it,ZydisDecodedInstruction &ins,ZydisDecodedOperand (&v)[ZYDIS_MAX_OPERAND_COUNT]) {
     if (it[-1].flow!=Flow::Next || it[-1].no_return || it[-1].ip<function.first ||
-        it->ip-it[-1].ip!=it[-1].length || paths.root(it->ip)) return false;
-    bool incoming=false;
-    if (!paths.predecessors(it->ip,[&](auto){incoming=true;}) || incoming) return false;
+        it->ip-it[-1].ip!=it[-1].length || entry(it->ip)) return false;
     --it;
     return intel_decoder().read_data(image.at(it->ip,true),ins,v) && ins.length==it->length;
 }
 
 // Trace both operands of CMOVZ back to the equality and replacement.
 // A compare on a wider register cannot exclude a value of its low byte.
-std::string remapped_input(const Image &image,FunctionRegions::Span function,const TransferPaths &paths,
+std::string remapped_input(const Image &image,FunctionRegions::Span function,const auto &entry,
                            OpIter begin,OpIter it,std::uint32_t load,std::span<const std::uint32_t> targets,
                            ZydisRegister input,ZydisRegister replacement,unsigned width,DispatchPreview *preview) {
     auto parent=[](ZydisRegister r){return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);};
@@ -2229,7 +2227,7 @@ std::string remapped_input(const Image &image,FunctionRegions::Span function,con
     for (unsigned steps=0;steps<12 && it!=begin;++steps) {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
-        if (!previous_selector(image,function,paths,it,ins,v)) return {};
+        if (!previous_selector(image,function,entry,it,ins,v)) return {};
         const auto m=ins.mnemonic;
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &op=v[i];
@@ -2270,34 +2268,40 @@ std::string remapped_input(const Image &image,FunctionRegions::Span function,con
 // Invert a straight-line selector calculation for the displayed rows.
 // The source register denotes its value immediately before the named
 // instruction. Neither the input range nor any case is assumed reachable.
-std::string normalized_input(const Image &image,FunctionRegions::Span function,const DispatchInput &info,
-                             std::span<const FlowInstruction> ops,const TransferPaths &paths,
-                             std::span<const std::uint32_t> targets,ZydisRegister index,DispatchPreview *preview) {
-    if (info.load<=function.first || info.load>=function.second) return {};
-    auto it=std::lower_bound(ops.begin(),ops.end(),info.load,[](const auto &op,auto ip){return op.ip<ip;});
-    if (it==ops.end() || it->ip!=info.load || (it+1!=ops.end() && it[1].ip-it->ip<it->length)) return {};
+std::string normalized_input(const Image &image,FunctionRegions::Span function,std::uint32_t load,
+                             std::span<const FlowInstruction> ops,const auto &entry,
+                             std::span<const std::uint32_t> targets,ZydisRegister index,DispatchPreview *preview,
+                             bool live_only=false) {
+    if (load<=function.first || load>=function.second) return {};
+    auto it=std::lower_bound(ops.begin(),ops.end(),load,[](const auto &op,auto ip){return op.ip<ip;});
+    if (it==ops.end() || it->ip!=load || (it+1!=ops.end() && it[1].ip-it->ip<it->length)) return {};
     auto parent=[](ZydisRegister reg) {return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,reg);};
     auto source=index;
     unsigned width=64;
     std::uint64_t first=0,last=targets.size()-1;
     bool contiguous=true;
-    auto start=info.load;
+    auto start=load;
+    unsigned written=0;
     for (unsigned steps=0;steps<12 && it!=ops.begin();++steps) {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
-        if (!previous_selector(image,function,paths,it,ins,v)) break;
+        if (!previous_selector(image,function,entry,it,ins,v)) break;
         const auto wanted=parent(source);
-        if (std::none_of(v,v+ins.operand_count,[&](const auto &op) {
-                return op.type==ZYDIS_OPERAND_TYPE_REGISTER && (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
-                       parent(op.reg.value)==wanted;
-            })) continue;
+        bool defines=false;
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &op=v[i];
+            if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (parent(op.reg.value)==wanted) defines=true;
+            if (const auto id=gpr_number(op.reg.value);id>=0) written|=1u<<id;
+        }
+        if (!defines) continue;
         if (ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
             parent(v[0].reg.value)!=wanted) break;
         // Constant low parts, zero extension and bit masks can make a
         // physical row impossible even when the full selector is unknown.
         // Carry the closest such constraint backwards through additions
         // only. Higher bits cannot affect a low dword addition.
-        if (preview && !preview->test_mask && width>=32 && (v[0].actions&ZYDIS_OPERAND_ACTION_WRITE)) {
+        if (!live_only && preview && !preview->test_mask && width>=32 && (v[0].actions&ZYDIS_OPERAND_ACTION_WRITE)) {
             const bool high=v[0].reg.value>=ZYDIS_REGISTER_AH && v[0].reg.value<=ZYDIS_REGISTER_BH;
             const auto bits=high ? 0xff00u : v[0].size==8 ? 0xffu : v[0].size==16 ? 0xffffu : UINT32_MAX;
             std::uint32_t mask=0,value=0;
@@ -2309,7 +2313,7 @@ std::string normalized_input(const Image &image,FunctionRegions::Span function,c
             } else if (ins.mnemonic==ZYDIS_MNEMONIC_MOVZX && (v[1].size==8 || v[1].size==16)) {
                 mask=bits&~((1u<<v[1].size)-1);
             }
-            if (mask && !std::ranges::any_of(targets,[&](auto ip){return ip>it->ip && ip<=info.load;})) {
+            if (mask && !std::ranges::any_of(targets,[&](auto ip){return ip>it->ip && ip<=load;})) {
                 preview->test_mask=mask;
                 preview->test_value=value;
                 preview->test_bias=static_cast<std::uint32_t>(first);
@@ -2317,8 +2321,8 @@ std::string normalized_input(const Image &image,FunctionRegions::Span function,c
         }
         if (v[0].size!=32 && v[0].size!=64) break;
         width=std::min<unsigned>(width,v[0].size);
-        if (contiguous && !first && ins.mnemonic==ZYDIS_MNEMONIC_CMOVZ && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
-            return remapped_input(image,function,paths,ops.begin(),it,info.load,targets,wanted,v[1].reg.value,width,preview);
+        if (!live_only && contiguous && !first && ins.mnemonic==ZYDIS_MNEMONIC_CMOVZ && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
+            return remapped_input(image,function,entry,ops.begin(),it,load,targets,wanted,v[1].reg.value,width,preview);
         if (width<32 || !(v[0].actions&ZYDIS_OPERAND_ACTION_WRITE)) break;
         const auto mask=width==64 ? UINT64_MAX : std::uint64_t(UINT32_MAX);
         if (last>mask) return {};
@@ -2352,12 +2356,17 @@ std::string normalized_input(const Image &image,FunctionRegions::Span function,c
     }
     // Candidate rows have intentionally not been added to predecessors.
     // Reject a candidate that could itself bypass part of this calculation.
-    if (!contiguous || !first || std::any_of(targets.begin(),targets.end(),[&](auto ip){return ip>start && ip<=info.load;}))
+    if (!contiguous || !first || std::any_of(targets.begin(),targets.end(),[&](auto ip){return ip>start && ip<=load;}))
         return {};
+    // A closed table has no instruction-qualified input note. Its row
+    // may only name a source that still holds that value at the lookup.
+    const auto id=gpr_number(source);
+    if (live_only && (id<0 || (written&(1u<<id)))) return {};
     if (preview) {
         preview->input=ZydisRegisterGetString(source);
         preview->bias=first;
     }
+    if (live_only) return {};
     std::string rows="0",values="0x"+hex_rva(first);
     if (last!=first) {
         rows+=".."+std::to_string(targets.size()-1);
@@ -2421,7 +2430,12 @@ std::string relative_targets(const Image &image,FilePointers &slots,FunctionRegi
             text+="["+std::to_string(i)+"] => +0x"+hex_rva(targets[i]);
         }
     }
-    text+=normalized_input(image,function,info,ops,paths,targets,reg,output);
+    const auto entry=[&](std::uint32_t ip) {
+        if (paths.root(ip)) return true;
+        bool incoming=false;
+        return !paths.predecessors(ip,[&](auto){incoming=true;}) || incoming;
+    };
+    text+=normalized_input(image,function,info.load,ops,entry,targets,reg,output);
     if (count==relative_preview) text+=" (preview)";
     if (output) {
         output->count=count;
@@ -2431,6 +2445,22 @@ std::string relative_targets(const Image &image,FilePointers &slots,FunctionRegi
     return text;
 }
 } // namespace
+
+void case_input(const Image &image,FlowRange range,const FlowListing &code,const SwitchTable &table,
+                DispatchPreview &preview) {
+    if (!range.end || !table.indexed_cases() || table.remap_load || table.subscript>=16 ||
+        table.backing_bytes!=4*table.targets.size() || !code.partial.empty() || code.overlapping ||
+        code.labels.empty()) return;
+    // The completed listing already marks every incoming edge, including
+    // table targets and call entries. Stop at the same roots as a preview.
+    std::pair<std::uint32_t,std::uint32_t> interior{};
+    const auto entry=[&](std::uint32_t ip) {
+        return ip==image.pe.entry_rva || image.runtime_start(ip,interior) ||
+               std::binary_search(code.labels.begin(),code.labels.end(),ip);
+    };
+    const auto reg=ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,static_cast<ZyanU8>(table.subscript));
+    normalized_input(image,{range.start,*range.end},table.table_load,code.ops,entry,table.targets,reg,&preview,true);
+}
 
 unsigned relocated_pointer_run(const Image &image,std::uint32_t first,unsigned count,unsigned extent) {
     if (first<16 || (first&7) || count<2 || count>256 || extent<=count ||

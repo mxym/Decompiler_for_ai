@@ -985,7 +985,7 @@ void input_table_rows(std::array<std::uint8_t,176> &bytes,unsigned start) {
 // Each arm may establish a different subset before subtracting the bias.
 void bit_selected_tables() {
     const auto check=[](bool expected,unsigned change=0,std::initializer_list<std::uint8_t> patch={},
-                        unsigned bits=0x70,unsigned maximum=6,bool raw=false) {
+                        unsigned bits=0x70,unsigned maximum=6,bool raw=false,bool live=true) {
         std::array<std::uint8_t,176> bytes{
             0x0f,0xb6,0xc2,0x83,0xf8,6,0x77,0x38,      // EAX = DL, JA exit
             0x41,0xb8,0x70,0,0,0,0x41,0x0f,0xa3,0xc0    // BT R8D,EAX
@@ -1029,9 +1029,20 @@ void bit_selected_tables() {
         require(!run(low) && !low && run(exact) && !exact,"BT index work");
         require(trial.switches.size()==1 && trial.switches.at(0x1034).targets==
                 std::vector<std::uint32_t>{0x1040,0x1048,0x1050},"BT slot order");
+
+        FlowSession session(image,dfa::GpuMode::Off);
+        const auto page=session.table_cases({0x1000,0x1060},0x1034,2,1);
+        require(page && page->scope=="switch; 3 slots" && page->lines.size()==2 &&
+                page->lines[0].state_value==1 && page->lines[1].state_value==2 &&
+                page->lines[0].text==(live ? "[1] ; al=0x5" : "[1]") &&
+                page->lines[1].text==(live ? "[2] ; al=0x6" : "[2]"),"BT physical slot aliases");
     };
     check(true);
     check(true,0,{},6,2,true);
+    check(true,0x23,{0x83,0xe9,4});                  // SUB ECX,4
+    // The index is still AL - 4 at its definition, but AL changes before
+    // the lookup. Keep the verified indices without a stale alias.
+    check(true,0x1c,{0x73,0x22,0x0f,0xb6,0xc8,0x83,0xc1,0xfc,0xb0,1},0x70,6,false,false);
     check(true,0x1e,{0x72},0x0f);                    // JC exit
     check(true,14,{0x66,0x41,0x0f,0xa3,0xc0});       // modulo 16 is harmless
     check(true,0x12,{0x72,12,0x41,0xb8,0x20,0,0,0,0x41,0x0f,0xa3,0xc0},0x50);
