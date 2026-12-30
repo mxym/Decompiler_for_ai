@@ -1,6 +1,8 @@
 #include "native_exception.hpp"
 #include "native_elf.hpp"
 #include "native_function_cfg.hpp"
+#include "native_dominance.hpp"
+#include "native_transfer_frontier.hpp"
 #include "native_decode.hpp"
 #include "native_function.hpp"
 #include "native_pe_runtime.hpp"
@@ -403,7 +405,7 @@ struct StateMap {
     // canonical subintervals, so a long unwind chain needn't enumerate
     // all its descendants afresh for every cleanup.
     template<class Rank>
-    void prepare(std::uint32_t end,std::size_t paths,Rank rank) {
+    void prepare(std::uint32_t end,Rank rank) {
         struct Run { unsigned state; Span pcs; };
         std::vector<Run> ordered;
         ordered.reserve(changes.size());
@@ -431,6 +433,13 @@ struct StateMap {
             ranks.push_back(r.state);
             spans.push_back(r.pcs);
         }
+    }
+    // A nested FH4 continuation needs a state witness before the try
+    // records have all been read. Reuse that same order for PC queries.
+    void state_order(std::uint32_t end) {
+        if (ranks.empty()) prepare(end,[](unsigned state){ return state; });
+    }
+    void index(std::size_t paths) {
         if (paths*ranks.size()<=32768) return;
         const auto count=static_cast<unsigned>(ranks.size());
         const auto base=std::bit_ceil(count);
@@ -583,38 +592,17 @@ struct HandlerExits {
         struct ExitState {
             std::uint32_t ip,continuation;
             unsigned zero;
-            bool operator==(const ExitState &) const = default;
+            std::uint16_t link=0;
         };
-        struct StateHash {
-            std::size_t operator()(const ExitState &s) const noexcept {
-                const auto key=(std::uint64_t{s.continuation}<<32)|s.ip;
-                return std::hash<std::uint64_t>{}(key ^ (s.zero*0x9e3779b97f4a7c15ull));
-            }
-        };
-        // The metadata and instruction budgets already bound the number
-        // of seeds and successors. A busy join must not spend a second,
-        // smaller allowance merely because more successors are pending.
-        std::array<ExitState,48> small;
-        unsigned used=0;
-        std::optional<std::unordered_set<ExitState,StateHash>> visited;
-        auto enter=[&](const ExitState &state) {
-            if (used<small.size()) {
-                const auto last=small.begin()+used;
-                if (std::find(small.begin(),last,state)!=last) return false;
-                small[used++]=state;
-                return true;
-            }
-            if (!visited) visited.emplace(small.begin(),small.end());
-            return visited->insert(state).second;
-        };
-        std::vector<ExitState> pending;
+        xref::ProofQueue<ExitState,16384,48,128> visited(left,end-begin>2048);
+        xref::TransferFrontier<ExitState> work;
         if (nested) {
             // A nested FH4 resume starts with fresh registers. Only seed
             // explicitly verified, local resume PCs, never cleanup entries.
             for (const auto &action:nested->paths) for (auto pc:action.continuations)
-                if (pc>begin && pc<end) pending.push_back({pc,0,0});
+                if (pc>begin && pc<end) work.schedule({pc,0,0});
         }
-        pending.push_back({p.entry,0,0});
+        work.active={p.entry,0,0};
         std::vector<std::uint32_t> rethrows,other_inputs;
         std::unordered_set<std::uint32_t> return_pcs;
         bool resume=false,freed=false,linear=true;
@@ -634,110 +622,121 @@ struct HandlerExits {
                 p.detail+="; handler exit scan budget exhausted";
             }
         };
-        while (!pending.empty()) {
-            auto [ip,continuation,zero]=pending.back();
-            pending.pop_back();
-            while (begin<=ip && ip<end) {
-                if (!enter({ip,continuation,zero})) break;
-                if (!left) return finish(true);
-                --left;
-                ZydisDecodedInstruction ins;
-                ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-                if (!intel_decoder().read(im.at(ip,true),ins,ops) || ins.length>end-ip) break;
-                if (continuation && ins.mnemonic==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible &&
-                    ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                    return_pcs.insert(continuation).second)
-                    p.continuations.push_back(continuation);
-                if (terminal_instruction(ins,im.pe.subsystem) || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT) break;
-                const auto next=ip+ins.length;
-                const bool branch=ins.meta.category==ZYDIS_CATEGORY_COND_BR;
-                const bool jump=ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR;
-                if (cleanup && linear) {
-                    if (branch || jump) linear=false;
-                    else if (ended && ins.meta.category!=ZYDIS_CATEGORY_CALL && ins.mnemonic!=ZYDIS_MNEMONIC_NOP)
-                        linear=ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
-                            (ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                             ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,ops[0].reg.value)!=ZYDIS_REGISTER_RSP);
-                }
-                const bool carry=ins.mnemonic==ZYDIS_MNEMONIC_NOP || (ins.raw.imm[0].is_relative &&
-                    (ins.mnemonic==ZYDIS_MNEMONIC_JMP || (branch && visible_data(ins))));
-                if (owner) {
-                    // Carry a PC only over ordinary relative JMP/Jcc. Calls,
-                    // implicit register effects and indirect transfers cannot
-                    // certify that this is still the funclet's return value.
-                    if (!carry && !restores_stack(ins,ops)) continuation=0;
-                    if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && ins.operand_count_visible==2 &&
-                        ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value==ZYDIS_REGISTER_RAX &&
-                        ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[1].mem.base==ZYDIS_REGISTER_RIP &&
-                        ops[1].mem.index==ZYDIS_REGISTER_NONE && ins.address_width==64) {
-                        const auto dst=std::int64_t(next)+ops[1].mem.disp.value;
-                        if (owner->entry<dst && dst<owner->entry_end) continuation=static_cast<std::uint32_t>(dst);
-                    }
-                }
-                if (branch || jump || ins.meta.category==ZYDIS_CATEGORY_CALL) {
-                    if (!ins.operand_count_visible || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) break;
-                    std::optional<std::uint32_t> direct;
-                    if (ins.raw.imm[0].is_relative) {
-                        const auto dst=std::int64_t(next)+ins.raw.imm[0].value.s;
-                        if (dst<0 || dst>=im.pe.image_size) break;
-                        direct=static_cast<std::uint32_t>(dst);
-                    }
-                    if ((branch || jump) && direct && begin<=*direct && *direct<end) {
-                        pending.push_back({*direct,continuation,jump && carry ? zero : 0});
-                    }
-                    if (!branch) {
-                        const auto symbol=exception_import(im,ip,ins,ops[0],direct);
-                        const bool vc=pe_cxx_throw(symbol) || (msvc && direct && zero==3 &&
-                            NoReturnCalls(im).cpp_throw_wrapper(*direct));
-                        const auto abi=pe_exception_symbol(symbol);
-                        const bool gnu=abi=="__cxa_rethrow";
-                        const bool unwind=abi=="_Unwind_Resume";
-                        // Setting both null arguments clears any carried
-                        // return PC, so this state is unique per rethrow.
-                        if (msvc && zero!=3) other_inputs.push_back(ip);
-                        if (msvc && vc && zero==3) rethrows.push_back(ip);
-                        if (!msvc && gnu) {
-                            p.detail+="; rethrow at "+at(ip);
-                            if (pads) {
-                                // GCC's rethrow call may itself have an LSDA
-                                // record for an enclosing cleanup or catch.
-                                if (const auto pad=covering_pad(*pads,ip,next))
-                                    p.detail+=" -> landing pad "+at(pad->entry);
-                            }
-                        }
-                        // An inner and an outer catch can unwind in one
-                        // straight-line cleanup tail. Do not join sites
-                        // reached through different successors.
-                        if (cleanup && abi=="__cxa_end_catch") {
-                            if (!ended || (linear && ended<4))
-                                p.detail+=(ended ? "; next end_catch at " : "; end_catch at ")+at(ip);
-                            ++ended;
-                        } else if (ended) linear=false;
-                        if (cleanup && !freed && abi=="__cxa_free_exception") {
-                            p.detail+="; free_exception at "+at(ip);
-                            freed=true;
-                        }
-                        if (!msvc && !resume && unwind) {
-                            p.detail+="; resumes unwind at "+at(ip);
-                            resume=true;
-                        }
-                        if (jump || vc || gnu || unwind || abi=="__cxa_throw" || abi=="_ZSt9terminatev" ||
-                            (abi=="__cxa_call_terminate" && symbol.starts_with("libstdc++-6.dll!"))) break;
-                    }
-                }
-                const auto arg=msvc ? null_argument(ins,ops) : 0u;
-                if (!carry || branch) zero=arg ? zero|arg : 0;
-                ip=next;
+        using Step=xref::TransferStep;
+        auto locate=[&](const ExitState &s)->std::optional<xref::TransferSite> {
+            if (s.ip<begin || s.ip>=end) return xref::TransferSite{};
+            const auto hash=(s.ip*0x9e3779b9u) ^ (s.continuation*0x85ebca6bu) ^ (s.zero*0xc2b2ae35u);
+            const auto before=visited.size;
+            if (!visited.admit(s.ip,hash>>20,[&](const ExitState &v) {
+                return v.continuation==s.continuation && v.zero==s.zero;
+            },[&](std::uint16_t head,unsigned) { return ExitState{s.ip,s.continuation,s.zero,head}; })) return {};
+            if (visited.size==before) return xref::TransferSite{};
+            --left;
+            return xref::TransferSite{s.ip,begin,end};
+        };
+        auto apply=[&](std::uint32_t ip,const xref::TransferDecode::Data *row) {
+            if (!row) return Step::Done;
+            auto &continuation=work.active.continuation;
+            auto &zero=work.active.zero;
+            const auto &ins=row->ins;
+            const auto &ops=row->ops;
+            if (continuation && ins.mnemonic==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible &&
+                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                return_pcs.insert(continuation).second)
+                p.continuations.push_back(continuation);
+            if (terminal_instruction(ins,im.pe.subsystem) || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT) return Step::Done;
+            const auto next=ip+ins.length;
+            const bool branch=ins.meta.category==ZYDIS_CATEGORY_COND_BR;
+            const bool jump=ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR;
+            if (cleanup && linear) {
+                if (branch || jump) linear=false;
+                else if (ended && ins.meta.category!=ZYDIS_CATEGORY_CALL && ins.mnemonic!=ZYDIS_MNEMONIC_NOP)
+                    linear=ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                        (ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                         ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,ops[0].reg.value)!=ZYDIS_REGISTER_RSP);
             }
-        }
-        finish(false);
+            const bool carry=ins.mnemonic==ZYDIS_MNEMONIC_NOP || (ins.raw.imm[0].is_relative &&
+                (ins.mnemonic==ZYDIS_MNEMONIC_JMP || (branch && visible_data(ins))));
+            if (owner) {
+                // Carry a PC only over ordinary relative JMP/Jcc. Calls,
+                // implicit register effects and indirect transfers cannot
+                // certify that this is still the funclet's return value.
+                if (!carry && !restores_stack(ins,ops)) continuation=0;
+                if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && ins.operand_count_visible==2 &&
+                    ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value==ZYDIS_REGISTER_RAX &&
+                    ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[1].mem.base==ZYDIS_REGISTER_RIP &&
+                    ops[1].mem.index==ZYDIS_REGISTER_NONE && ins.address_width==64) {
+                    const auto dst=std::int64_t(next)+ops[1].mem.disp.value;
+                    if (owner->entry<dst && dst<owner->entry_end) continuation=static_cast<std::uint32_t>(dst);
+                }
+            }
+            if (branch || jump || ins.meta.category==ZYDIS_CATEGORY_CALL) {
+                if (!ins.operand_count_visible || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return Step::Done;
+                std::optional<std::uint32_t> direct;
+                if (ins.raw.imm[0].is_relative) {
+                    const auto dst=std::int64_t(next)+ins.raw.imm[0].value.s;
+                    if (dst<0 || dst>=im.pe.image_size) return Step::Done;
+                    direct=static_cast<std::uint32_t>(dst);
+                }
+                if ((branch || jump) && direct && begin<=*direct && *direct<end) {
+                    work.schedule({*direct,continuation,jump && carry ? zero : 0});
+                }
+                if (!branch) {
+                    const auto symbol=exception_import(im,ip,ins,ops[0],direct);
+                    const bool vc=pe_cxx_throw(symbol) || (msvc && direct && zero==3 &&
+                        NoReturnCalls(im).cpp_throw_wrapper(*direct));
+                    const auto abi=pe_exception_symbol(symbol);
+                    const bool gnu=abi=="__cxa_rethrow";
+                    const bool unwind=abi=="_Unwind_Resume";
+                    // Setting both null arguments clears any carried
+                    // return PC, so this state is unique per rethrow.
+                    if (msvc && zero!=3) other_inputs.push_back(ip);
+                    if (msvc && vc && zero==3) rethrows.push_back(ip);
+                    if (!msvc && gnu) {
+                        p.detail+="; rethrow at "+at(ip);
+                        if (pads) {
+                            // GCC's rethrow call may itself have an LSDA
+                            // record for an enclosing cleanup or catch.
+                            if (const auto pad=covering_pad(*pads,ip,next))
+                                p.detail+=" -> landing pad "+at(pad->entry);
+                        }
+                    }
+                    // An inner and an outer catch can unwind in one
+                    // straight-line cleanup tail. Do not join sites
+                    // reached through different successors.
+                    if (cleanup && abi=="__cxa_end_catch") {
+                        if (!ended || (linear && ended<4))
+                            p.detail+=(ended ? "; next end_catch at " : "; end_catch at ")+at(ip);
+                        ++ended;
+                    } else if (ended) linear=false;
+                    if (cleanup && !freed && abi=="__cxa_free_exception") {
+                        p.detail+="; free_exception at "+at(ip);
+                        freed=true;
+                    }
+                    if (!msvc && !resume && unwind) {
+                        p.detail+="; resumes unwind at "+at(ip);
+                        resume=true;
+                    }
+                    if (jump || vc || gnu || unwind || abi=="__cxa_throw" || abi=="_ZSt9terminatev" ||
+                        (abi=="__cxa_call_terminate" && symbol.starts_with("libstdc++-6.dll!"))) return Step::Done;
+                }
+            }
+            const auto arg=msvc ? null_argument(ins,ops) : 0u;
+            if (!carry || branch) zero=arg ? zero|arg : 0;
+            work.active.ip=next;
+            return Step::Advance;
+        };
+        finish(!work.run(im,nullptr,locate,apply));
     }
 };
 
 template<class Visit>
 void describe_tries(ExceptionPaths &out,std::vector<TryBlock> &tries,StateMap &map,std::uint32_t end,Visit visit) {
     std::vector<unsigned> order,stack;
-    if (!tries.empty()) map.prepare(end,out.paths.size(),[](unsigned state){ return state; });
+    if (!tries.empty()) {
+        map.state_order(end);
+        map.index(out.paths.size());
+    }
     for (unsigned i=0;i<tries.size();++i) order.push_back(i);
     std::sort(order.begin(),order.end(),[&](auto i,auto j) {
         const auto &a=tries[i],&b=tries[j];
@@ -781,39 +780,27 @@ struct UnwindStep {
 };
 void describe_cleanups(ExceptionPaths &out,const std::vector<UnwindStep> &steps,StateMap &map,std::uint32_t end) {
     if (steps.empty()) return;
-    struct Node { unsigned first=0,sibling=0,begin=0,end=0,nearest=0; };
+    struct Node { unsigned begin=0,size=0,nearest=0; };
     std::vector<Node> tree(steps.size()+1);
-    for (unsigned i=1;i<tree.size();++i) {
-        auto &parent=tree[steps[i-1].parent];
-        tree[i].sibling=parent.first;
-        parent.first=i;
-        tree[i].nearest=steps[i-1].action ? i : parent.nearest;
-    }
-    unsigned rank=0;
-    for (unsigned i=0;;) {
-        auto &node=tree[i];
-        if (node.first) {
-            i=node.first;
-            node.first=tree[i].sibling;
-            tree[i].begin=rank++;
-        } else {
-            node.end=rank;
-            if (!i) break;
-            i=steps[i-1].parent;
-        }
-    }
-    map.prepare(end,steps.size(),[&](unsigned state) {
+    index_subtrees(0,static_cast<unsigned>(tree.size()),
+        [&](unsigned v) { return steps[v-1].parent; },
+        [&](unsigned v) { return TreeSlots{tree[v].begin,tree[v].size}; });
+    map.prepare(end,[&](unsigned state) {
         return state<steps.size() ? tree[state+1].begin : UINT32_MAX;
     });
+    map.index(steps.size());
     for (unsigned i=0;i<steps.size();++i) {
         const auto [parent,action]=steps[i];
+        const auto next=tree[parent].nearest;
+        auto &node=tree[i+1];
+        node.nearest=action ? i+1 : next;
         if (!action) continue;
         auto &path=out.paths[action-1];
         if (!path.detail.empty()) path.detail+="; ";
         path.detail+="unwind state "+std::to_string(i)+" -> "+(parent ? std::to_string(parent-1) : "-1");
-        if (const auto next=tree[parent].nearest)
+        if (next)
             path.detail+="; next cleanup state "+std::to_string(next-1)+" at "+at(out.paths[steps[next-1].action-1].entry);
-        map.describe(path,tree[i+1].begin,tree[i+1].end);
+        map.describe(path,node.begin,node.begin+node.size);
     }
 }
 
@@ -1192,15 +1179,7 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
     const bool separated=split!=SplitMap::Unverified;
     bool witnessed=(named || peer) && tb && ((separated && (fn.handler_flags&1)) ||
                                    ((flags&3)==1 && fn.entry==fn.begin && fn.entry_end==fn.end));
-    std::vector<unsigned> active;
-    if (witnessed) {
-        for (std::size_t i=0;i<map.changes.size();++i) {
-            const auto [pc,state]=map.changes[i];
-            const auto next=i+1<map.changes.size() ? map.changes[i+1].pc : fn.entry_end;
-            if (state && pc<next) active.push_back(state-1);
-        }
-        std::sort(active.begin(),active.end());
-    }
+    if (witnessed && split!=SplitMap::Empty) map.state_order(fn.entry_end);
     std::vector<ScopePc> resumes;
     std::vector<TryBlock> blocks;
     Fh4Context slot_proof;
@@ -1210,8 +1189,8 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
             const auto lo=tries.compressed(),hi=tries.compressed(),last=tries.compressed();
             require(lo<=hi && hi<=last && last<65536);
             if (witnessed && split!=SplitMap::Empty) {
-                const auto state=std::lower_bound(active.begin(),active.end(),lo);
-                witnessed=state!=active.end() && *state<=hi;
+                const auto state=std::lower_bound(map.ranks.begin(),map.ranks.end(),lo);
+                witnessed=state!=map.ranks.end() && *state<=hi;
             }
             auto handlers=data(im,tries.word());
             const auto count=budget.take(handlers.compressed());

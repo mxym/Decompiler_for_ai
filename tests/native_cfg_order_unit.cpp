@@ -2,6 +2,7 @@
 #include "native_function.hpp"
 #include "native_compact_rows.hpp"
 #include "native_exception.hpp"
+#include "native_dominance.hpp"
 #include "native_liveness.hpp"
 #include "native_input_ssa.hpp"
 #include "native_known_facts.hpp"
@@ -27,6 +28,29 @@ using Graph=std::array<unsigned,count>;
 
 void require(bool value,const char *what) {
     if (!value) throw std::runtime_error(what);
+}
+
+void tree_intervals() {
+    // All 7! parent-before-child trees on eight nodes. Check membership
+    // against parent chains and the order needed for EH range charging.
+    struct Node { unsigned parent,first,count; };
+    for (unsigned seed=0;seed<5040;++seed) {
+        std::array<Node,8> nodes{};
+        unsigned code=seed;
+        for (unsigned i=1;i<nodes.size();++i) {
+            nodes[i].parent=code%i;
+            code/=i;
+        }
+        index_subtrees(0,8,[&](unsigned v) { return nodes[v].parent; },
+            [&](unsigned v) { return TreeSlots{nodes[v].first,nodes[v].count}; });
+        for (unsigned i=0;i<nodes.size();++i) for (unsigned j=0;j<nodes.size();++j) {
+            const auto &a=nodes[i],&b=nodes[j];
+            auto p=j;
+            while (p>i) p=nodes[p].parent;
+            require((b.first-a.first<a.count)==(p==i),"tree coverage");
+            if (i && i<j && a.parent==b.parent) require(b.first+b.count<=a.first,"unwind sibling order");
+        }
+    }
 }
 
 void transfer_arrivals() {
@@ -886,6 +910,7 @@ void partition() {
 int main() {
     try {
         compact_coordinates();
+        tree_intervals();
         transfer_arrivals();
         value_domains();
         arithmetic_states();

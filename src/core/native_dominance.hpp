@@ -4,6 +4,22 @@
 #include <vector>
 
 namespace dfa::native {
+// Parent IDs precede child IDs in both DFS-numbered dominators and
+// the verified unwind table. Pack each subtree as a half-open interval,
+// with later siblings first. Reuse two existing fields in each record.
+struct TreeSlots { unsigned &first,&size; };
+template<class Parent,class At>
+void index_subtrees(unsigned root,unsigned count,Parent parent,At at) {
+    for (unsigned v=root;v<count;++v) at(v).size=1;
+    for (unsigned v=count-1;v>root;--v) {
+        const auto node=at(v),up=at(parent(v));
+        node.first=up.size;
+        up.size+=node.size;
+    }
+    at(root).first=0;
+    for (unsigned v=root+1;v<count;++v) at(v).first+=at(parent(v)).first;
+}
+
 // Dominators relative to either a function entry (forward CSR) or a
 // query target (reverse CSR). Reverse dominance means a path from a
 // successor to the target necessarily revisits the dominating branch.
@@ -81,21 +97,9 @@ public:
             if (node.idom != node.semi) node.idom = nodes[node.idom].idom;
         }
 
-        // Dominators precede their children in DFS order. Compute subtree sizes
-        // bottom-up, then assign a contiguous interval to every subtree without
-        // storing a second adjacency list.
-        for (auto &node : nodes) node.semi = 1;
-        for (auto v = nodes.size() - 1; v > 1; --v)
-            nodes[nodes[v].idom].semi += nodes[v].semi;
-        nodes[1].ancestor = 0;
-        nodes[1].next = 1;
-        for (unsigned v = 2; v < nodes.size(); ++v) {
-            auto &node = nodes[v];
-            auto &cursor = nodes[node.idom].next;
-            node.ancestor = cursor;
-            cursor += node.semi;
-            node.next = node.ancestor + 1;
-        }
+        index_subtrees(1,static_cast<unsigned>(nodes.size()),
+            [&](unsigned v) { return nodes[v].idom; },
+            [&](unsigned v) { return TreeSlots{nodes[v].ancestor,nodes[v].semi}; });
     }
 
     bool reachable(unsigned block) const { return rank[block] != 0; }

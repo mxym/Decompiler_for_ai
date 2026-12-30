@@ -571,6 +571,21 @@ def joint_consumers(data):
             and "pending[Levels==1 ? 0 : std::countr_zero(ready)]" in slots
             and all(w in resume for w in ranked) and not any(w in resume for w in retired)):
         shared["resume-state"] = "ProofQueue+TransferFrontier"
+    # The PC table projects metadata ranges. No private walk of the
+    # unwind tree, nested return states or second FH4 witness sort.
+    eh = data.get(filename("exception"), "")
+    dom = data.get(filename("dominance.hpp"), "")
+    old = ("std::vector<ExitState> pending", "struct StateHash", "unordered_set<ExitState",
+           "tree[i].sibling", "tree[i].begin=rank++", "active.push_back(state-1)")
+    actions = ("index_subtrees(0,", "return steps[v-1].parent;", "TreeSlots{tree[v].begin,tree[v].size}",
+               "map.describe(path,node.begin,node.begin+node.size)", "map.state_order(fn.entry_end)",
+               "map.state_order(end)", "map.ranks.begin()", "ProofQueue<ExitState,", "visited.admit(s.ip,",
+               "v.continuation==s.continuation && v.zero==s.zero", "TransferFrontier<ExitState> work",
+               "work.schedule({pc,0,0})", "work.schedule({*direct,continuation,", "work.run(im,nullptr,locate,apply)")
+    if ("resume-state" in shared and all(w in eh for w in actions) and not any(w in eh for w in old)
+            and "index_subtrees(1," in dom and "up.size+=node.size;" in dom
+            and "at(v).first+=at(parent(v)).first" in dom):
+        shared["action-state"] = "ProofQueue+TransferFrontier+index_subtrees"
     return shared
 
 
