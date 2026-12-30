@@ -1035,7 +1035,7 @@ def saved_above_arguments(exe, path):
     # into unrelated registers. Two other caller bodies must agree
     # about the stack extent, even if this owner contains more sites.
     def case(*, save="4c89442428", left="4c8b542428 4c01d0", right="488b542428 4839da 7602 31c0",
-             peers=2, reverse=False, competing=False, child="", prep="", nested=(), setup=FIFTH+REGS):
+             peers=2, reverse=False, competing=False, child="", prep="", nested=(), setup=FIFTH+REGS, straight=False):
         before, unwind, end = FRAME
         parts, sites = list(nested) or [LEAF], []
         fall, taken = B(left)+end, B(right)+end
@@ -1048,6 +1048,8 @@ def saved_above_arguments(exe, path):
         if reverse:
             fall, taken = taken, fall
         arms = B("85c0 74") + bytes([len(fall)]) + fall + taken
+        if straight:
+            arms = B("4c8b442428 498b10")+end
         for i in range(peers+1):
             start = program(parts+[B("c3")])[1][-1]
             extra = B("48c744242809000000") if competing and i == peers else b""
@@ -1099,10 +1101,13 @@ def saved_above_arguments(exe, path):
         # Give the last helper a real frame too. Its incoming private
         # area ends at displacement 0x28+0x30 from adjusted RSP.
         helpers.append(B("4883ec28")+leaf+B("4883c428 c3"))
-        row = case(nested=helpers, reverse=reverse)
-        seen = ("conditional" if "if Win64 frames" in row else
-                "strict" if "sub_1000(" in row else "physical")
-        assert expected == seen and "rsp+32" in row, (leaf, stages, row)
+        # A restore to the original register and a reload on both
+        # branch arms must enforce the same nested byte limit.
+        for straight in (False, True):
+            row = case(nested=helpers, reverse=reverse, straight=straight)
+            seen = ("conditional" if "if Win64 frames" in row else
+                    "strict" if "sub_1000(" in row else "physical")
+            assert expected == seen and "rsp+32" in row, (leaf, stages, row)
 
     for reverse in (False, True):
         assert "mem32[rsp+32]=7)" in case(reverse=reverse)

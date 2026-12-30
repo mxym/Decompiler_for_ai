@@ -3969,6 +3969,14 @@ struct WinStackCalls::Index {
         }).sources();
     }
 
+    WinExtent saved_extent(const Image &image,U32 target,unsigned count,unsigned cap=win64_read_limit) {
+        const auto allowance=std::min(extra_work,cap);
+        auto work=allowance;
+        const auto extent=win64_stack_extent(image,target,count,work);
+        extra_work-=allowance-work;
+        return extent;
+    }
+
     bool confirmed_saves(const Image &image,const FunctionCode &code,U32 pc,U32 target,const State &s,
                          const WinStackUse &use,U32 earliest,WinExtent &extent) {
         if (s.frame_unknown) return false;
@@ -3993,8 +4001,8 @@ struct WinStackCalls::Index {
         const auto cap=std::min(win64_read_limit-unsigned(std::popcount(mask)),extra_work);
         AbiBudget cost{cap};
         const bool reloaded=retained_slots(image,code,pc,mask,cost);
-        if (reloaded) extent=win64_stack_extent(image,target,use.count,cost.remaining);
         extra_work-=cap-cost.remaining;
+        if (reloaded) extent=saved_extent(image,target,use.count,cost.remaining);
         return reloaded;
     }
 
@@ -4063,13 +4071,14 @@ struct WinStackCalls::Index {
         // A separate frame object has no earlier argument-sized
         // writer. Its boundary proof makes no post-call reload claim.
         const bool open=!object && extent==WinExtent::Open;
-        proof.assumed_frame=extent==WinExtent::Assumed;
-        // An exposed home needs both initial input reads and an
-        // explicit check of every nested access to its address.
-        if (audit.escaped && !proof.assumed_frame) return false;
+        // An exposed home needs both initial reads and an explicit
+        // check of every nested use. Keep the frame assumption even
+        // if no further opaque call was needed to bound the address.
+        if (audit.escaped && extent==WinExtent::Open) return false;
+        proof.assumed_frame=audit.escaped || extent==WinExtent::Assumed;
         // If only the setup is certain, retain the individually
         // observed positions without closing the argument list.
-        if (split || extent!=WinExtent::Bounded) {
+        if (split || open || proof.assumed_frame) {
             if (!split && (!consumers(image,entry,target,proof,15,audit) ||
                 (s.clobber_from!=outside && s.clobber_from<int(first+8*use.count)))) return false;
             const auto &cfg=function_cfg(image,code);
@@ -4516,6 +4525,13 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
     }
     if (use.physical && !self && audit && binding.tested_receiver(s,*audit,layout.stack_use))
         use.physical=false;
+    // An immediate reload into the original register shows a caller
+    // save. It cannot limit what a nested helper reads before return.
+    if (binding.restores_next && !use.physical && !use.declared) {
+        const auto extent=index->saved_extent(image,target,use.count);
+        use.physical=extent==WinExtent::Open;
+        binding.assumed_frame=!use.physical && (extent==WinExtent::Assumed || (audit && audit->escaped));
+    }
     binding.apply(s,layout,call);
     if (use.physical && !self) {
         // Optional hints cannot spend another site's proof budget.
