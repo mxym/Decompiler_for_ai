@@ -6,11 +6,13 @@ v0.8.0 的 `--explain=entry --detail=full` 会把可验证的分支和循环整�
 
 `--explain` 的 `v0` 等短名表示有指令依据的局部值。切片默认用表达式和逐行的分支简记，`--detail=full` 可展开。批量读取可用 `dfa FILE --session=refs`，每页用 [expand_session.py](tools/expand_session.py) 还原普通 JSON v2。参见[命令行约定](docs/CLI.md)。
 
-首次查看函数可用 `dfa FILE --explain=context:entry --budget=tokens:240 --json`，同时取得摘要、局部字段证据、调用和数据引用。预算按行估计，实际 Token 可能更多。用返回的 `next` 续读。v0.5.0 的搜索使用 CPU，旧脚本请移除加速器选项。详见[一次了解函数](docs/CLI.md#一次了解函数)。
+首次查看函数可用 `dfa FILE --explain=context:entry --budget=tokens:240 --json`，同时取得摘要、局部字段证据、调用和数据引用。预算按行估计，实际 Token 可能更多。用返回的 `next` 续读。详见[一次了解函数](docs/CLI.md#一次了解函数)。
 
 在 Windows x64 PE 或 Linux x86-64 ELF 上，用 `--explain=slice:back:entry,return` 追踪整数返回值的来源，用 `--explain=slice:forward:entry,arg1` 看首个整数参数的影响。用 `--explain=layout:entry` 按对象来源核对跨函数字段访问。加 `--source-map=full --json` 可逐行追到机器指令，覆盖缺口见 `coverage.unresolved`。参见[切片](docs/CLI.md#按需追踪一个值)和[字段证据](docs/CLI.md#跨函数字段证据)。`--header --detail=full` 展开局部熵、API-set 和可用的 Go 类型信息。
 
-`dfa` 是给 AI 用的静态反编译器。支持 x86-64 PE、ELF 和单架构 Mach-O。打开有入口的程序，默认只解释入口函数。简单跳转直接读汇编，算术、条件和循环可读内置伪 C。
+`dfa` 是给 AI 用的静态反编译器。v0.8.0 正式支持 Windows x64（PE）和 Linux x86-64（ELF）。已有的单架构 Mach-O 读取能力不在本次发行支持范围内。打开有入口的程序，默认只解释入口函数。简单跳转直接读汇编，算术、条件和循环可读内置伪 C。
+
+从 v0.3.0 升级时，请从脚本中移除 `--gpu` 及其取值。自 v0.5.0 起，搜索仅用 CPU，无需 OpenCL。
 
 可下载 Windows x64 或 Linux x86-64 预编译包。解压后在该目录用 PowerShell 的 `.\dfa.exe` 或 Linux 的 `./dfa` 运行。下例的 `dfa` 表示已将该目录加入 PATH。[下载发行包](https://github.com/mxym/Decompiler_for_ai/releases/latest)
 

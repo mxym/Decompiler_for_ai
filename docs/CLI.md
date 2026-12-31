@@ -2,7 +2,9 @@
 
 伪代码里的 `$` 表示十六进制位移，例如 `[rsp+$20]` 表示栈指针加 32 字节。地址、RVA、位掩码和魔数沿用 `0x`。原始 `--asm` 和命令行地址输入不变。
 
-用 `dfa --help=commands` 查看下表，`dfa --help=json` 返回同一组 `commands` 。会话中用 `help` 或 `help xref`。每行左侧为进程选项，右侧为会话写法，方括号内可省略。
+自 v0.5.0 起已移除 `--gpu`，包括 `--gpu=off`。搜索仅用 CPU。旧脚本需删去该选项。
+
+用 `dfa --help=commands` 查看下表，`dfa --help=json` 返回同一组 `commands`。会话中用 `help` 或 `help xref`。每行左侧为进程选项，右侧为会话写法，方括号内可省略。
 
 <!-- BEGIN DFA COMMANDS -->
 ```text
