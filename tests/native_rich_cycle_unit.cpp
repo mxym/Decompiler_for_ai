@@ -40,9 +40,44 @@ struct Fixture {
     }
     bool shown() { return cycle_rvas(code,body)[1]!=0; }
 };
+
+void cold_alternative() {
+    for (auto incoming:{1u,2u}) {
+        Fixture fixture({0x74,0x01,0xc3,0xc3},0);
+        auto &code=fixture.code;
+        auto &body=fixture.body;
+        auto &gate=code.ops.at(0x1000);
+        auto &hot=code.ops.at(0x1002);
+        auto &cold=code.ops.at(0x1003);
+        code.has_targets=true;
+        gate.destination=&cold;
+        cold.incoming=incoming;
+        body.rows={
+            {.rva=0x1000,.kind=BodyRowKind::Condition,.op=&gate},
+            {.rva=0x1002,.kind=BodyRowKind::Statement,.op=&hot},
+            {.rva=0x1003,.kind=BodyRowKind::Text,.op=nullptr,.text="L1003:"},
+            {.rva=0x1003,.kind=BodyRowKind::Statement,.op=&cold},
+        };
+        body.alternatives.push_back(body.rows.back());
+        body.compact_rows={0,1,2,body.rows.size()};
+        const Image image{{}};
+        compact_alternatives(image,code,body);
+        require(body.view_size(true)==4,"cold alternative row count");
+        require(body.rows.front().region==RegionForm::None,"physical guard preserved");
+        if (incoming==1) {
+            require(body.view_at(true,0).region==RegionForm::Taken,"alternative folded under its guard");
+            require(body.view_at(true,1).op==&cold && body.view_at(true,1).indented==1,"alternative within arm");
+            require(body.view_at(true,2).text=="}" && body.view_at(true,3).op==&hot,"exact arm continuation");
+        } else {
+            require(body.view_at(true,2).text=="L1003:" && body.view_at(true,3).op==&cold,
+                    "shared cold entry preserved");
+        }
+    }
+}
 }
 
 int main() {
+    cold_alternative();
     const std::initializer_list<std::uint8_t> loop{0x01,0xd0,0xff,0xc9,0x75,0xfa,0xc3};
     Fixture memo(loop),early(loop,23);
     const auto pick=rich_cycle(memo.code,memo.body);

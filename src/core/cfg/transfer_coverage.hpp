@@ -23,6 +23,7 @@ public:
         :image(input),range(extent),listing(code) {}
     TailEdge classify(const FlowInstruction &);
 };
+bool consumes_return(const Image &,const FlowInstruction &);
 // Report recognized gaps in the existing walk, never synthesize an edge.
 void append_return_gap(std::string &,const Image &,const FunctionCode &);
 void append_return_gap(std::string &,const Image &,std::span<const FlowInstruction>);

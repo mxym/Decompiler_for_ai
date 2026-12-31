@@ -1,4 +1,5 @@
 #include "value_runs.hpp"
+#include "move_groups.hpp"
 #include "../display/native_display.hpp"
 #include "../native_micro_ir.hpp"
 
@@ -116,9 +117,15 @@ struct Values {
 }
 
 void value_runs(const Image &im,const FunctionCode &code,FunctionBody &body,StatementText render) {
-    if (!code.local_branches_known() || !code.local_dispatch_closed() || !code.jumps.empty() ||
-        im.legacy_text || im.project || im.is_macho() || code.apx || code.overlap || code.windowed ||
-        code.fragment || code.resume_rva || code.ops.size()>RunBudget::instructions) return;
+    if (im.legacy_text || im.project || im.is_macho() || code.overlap || code.windowed ||
+        code.fragment || !code.local_branches_known()) return;
+    const bool eligible=code.local_dispatch_closed() && code.jumps.empty() &&
+        !code.apx && !code.resume_rva && code.ops.size()<=RunBudget::instructions;
+    // Prove dead assignments before the presentation groups independent
+    // moves. An unrelated register move must not block a def-use proof.
+    if (eligible) eliminate_values(im,code,body,render);
+    ordered_moves(im,code,body);
+    if (!eligible) return;
     const auto &rows=body.ordered_rows.empty() ? body.rows : body.ordered_rows;
     Values pass{im,code,body,render};
     std::vector<BodyRow> out;

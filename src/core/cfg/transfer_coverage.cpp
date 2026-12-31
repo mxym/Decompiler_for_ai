@@ -78,7 +78,6 @@ TailEdge TailEdges::classify(const FlowInstruction &op) {
     return std::binary_search(restored->begin(),restored->end(),op.ip) ? target : TailEdge::Unverified;
 }
 
-namespace {
 // A direct CALL that takes its own return address off the stack as a
 // register input need not return to the byte after the CALL. Limit this
 // test to an entry POP, optionally preceded by CLD. No speculative walk.
@@ -90,6 +89,7 @@ bool consumes_return(const Image &image,const FlowInstruction &op) {
     return !bytes.empty() && (bytes.front()&0xf8)==0x58;
 }
 
+namespace {
 struct ReturnGaps {
     const Image &image;
     FlowInstruction prev{},prior{};

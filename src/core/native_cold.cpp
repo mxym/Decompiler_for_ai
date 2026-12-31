@@ -16,13 +16,13 @@ using It=decltype(FunctionCode::ops)::const_iterator;
 struct Layout {
     const Image &image;
     const FunctionCode &code;
-    const FunctionBody &body;
+    FunctionBody &body;
     std::size_t size;
 
     std::size_t original(std::size_t i) const {
         return body.compact_rows.empty() ? i : body.compact_rows[i];
     }
-    const Row &row(std::size_t i) const { return body.rows[original(i)]; }
+    const Row &row(std::size_t i) const { return body.compact_at(original(i)); }
     bool named(U32 ip) const {return image.project && !image.project->label(ip).empty();}
     std::size_t lower(U32 ip) const {
         std::size_t a=0,b=size;

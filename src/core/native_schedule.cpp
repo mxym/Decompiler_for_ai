@@ -4,7 +4,9 @@
 #include "native_function_cfg.hpp"
 #include "native_integer_select.hpp"
 #include "native_state_dispatch.hpp"
+#include "native_sources.hpp"
 #include "native_use.hpp"
+#include "cfg/structured_regions.hpp"
 #include <algorithm>
 #include <array>
 #include <iterator>
@@ -42,10 +44,15 @@ struct Graph {
     const FunctionCode &code;
     FunctionBody &body;
     std::span<const std::size_t> ids;
+    std::span<const BodyRow> ordered;
+    std::span<const std::pair<unsigned,std::uint32_t>> embedded_transfers;
+    unsigned ordered_depth=none;
+    const ir::RowText *ordered_renderer=nullptr;
     std::vector<Step> steps;
     std::vector<Block> blocks;
     CFGOrder flow,parents;
-    std::optional<Dominators> dom;
+    std::optional<Dominators> dom,post;
+    std::vector<bool> contains_loop;
     // Each test has at most one projectable input, the row immediately
     // preceding it. Key by that choice, never by a vector element address.
     struct Expressions {
@@ -55,7 +62,17 @@ struct Graph {
     };
     Expressions *expressions=nullptr;
     std::string expression(unsigned i,bool take,const BodyRow *input) const {
-        if (!expressions) return branch_expression(image,code,row(i),take,input);
+        const auto render=[&]() -> std::string {
+            if (!ordered_renderer) return branch_expression(image,code,row(i),take,input);
+            auto test=row(i);
+            test.text.clear();
+            test.structure(take ? Form::Taken : Form::If);
+            auto text=(*ordered_renderer)(std::move(test));
+            if (!text.starts_with("if (") || !text.ends_with(") {") ||
+                text.find_first_of(";\n")!=text.npos) return {};
+            return text.substr(4,text.size()-7);
+        };
+        if (!expressions) return render();
         auto &[slots,pairs]=*expressions;
         if (slots.empty()) slots.resize(steps.size(),none);
         auto &slot=slots[i];
@@ -64,7 +81,7 @@ struct Graph {
             pairs.push_back({input!=nullptr,{}});
         }
         auto &text=pairs[slot].text[take];
-        if (text.empty()) text=branch_expression(image,code,row(i),take,input);
+        if (text.empty()) text=render();
         return text;
     }
     struct Compound {
@@ -80,19 +97,14 @@ struct Graph {
     // (representative, physical copy). Keep this on the candidate graph:
     // several layouts may be tried against the same input rows.
     std::vector<std::pair<unsigned,unsigned>> duplicates;
-    struct Dispatch {
-        unsigned tail;
-        std::vector<unsigned> targets;
-        unsigned fallback=none;
-    };
-    std::vector<Dispatch> tables;
+    std::vector<schedule_detail::OrderedTopology::Dispatch> tables;
 
     Graph(const Image &source,const FunctionCode &fn,FunctionBody &output,
-          std::span<const std::size_t> index,std::vector<Step> ops)
-        : image(source),code(fn),body(output),ids(index),steps(std::move(ops)) {}
+          std::span<const std::size_t> index,std::vector<Step> ops,std::span<const BodyRow> full={})
+        : image(source),code(fn),body(output),ids(index),ordered(full),steps(std::move(ops)) {}
 
     std::size_t id(unsigned i) const { return ids.empty() ? i : ids[i]; }
-    const BodyRow &row(unsigned i) const { return body.compact_at(id(i)); }
+    const BodyRow &row(unsigned i) const { return ordered.empty() ? body.compact_at(id(i)) : ordered[i]; }
 
     bool parse() {
         struct Frame { unsigned open,pivot=none; };
@@ -552,6 +564,9 @@ struct Graph {
                 auto j=entry;
                 const BodyRow *input=nullptr;
                 if (steps[j].kind==StepKind::Action) {
+                    // Full output keeps every ordinary action as its own
+                    // row. Combine only the two existing lazy tests.
+                    if (!ordered.empty()) continue;
                     const auto &r=row(j);
                     if (!r.op || r.compact_count!=1 ||
                         steps[j].yes!=j+1) continue;
@@ -585,7 +600,7 @@ struct Graph {
                 // Preserve the identities of all projected tests across
                 // merges and polarity changes. Only the chosen layout will
                 // publish them as anchors on a final row.
-                if (body.track_sources) {
+                if (body.track_sources || !ordered.empty()) {
                     auto include=[&](unsigned pos) {
                         const auto part=steps[pos].compound;
                         if (part==none) pair.sources.push_back(pos);
@@ -1191,6 +1206,27 @@ struct Graph {
         return true;
     }
 
+    // Use the same projected edges for postdominance and layout. The
+    // synthetic exit joins terminal paths only. Paths that never reach
+    // it do not establish a continuation for the guard heuristic.
+    void ordered_joins() {
+        const auto exit=static_cast<unsigned>(blocks.size());
+        contains_loop.resize(exit);
+        for (unsigned v=0;v<exit;++v) if (blocks[v].header)
+            for (auto at=v;at!=none && !contains_loop[at];at=blocks[at].parent) contains_loop[at]=true;
+        CFGOrder to_exit,backwards;
+        if (!to_exit.link(exit+1,flow.edges.size()+exit,[&](unsigned v,auto &edges) {
+                if (v==exit) return true;
+                const auto successors=flow.successors(v);
+                if (successors.empty()) edges.push_back(exit);
+                else edges.insert(edges.end(),successors.begin(),successors.end());
+                return true;
+            }) || !to_exit.transpose(backwards)) return;
+        post.emplace(exit,backwards.offsets,backwards.edges,[&](unsigned v,auto visit) {
+            for (auto next:to_exit.successors(v)) visit(next);
+        });
+    }
+
     // Reverse the successor preference without rebuilding the graph.
     // Natural loops, dominators and subtree weights are order independent.
     // Only a different order of continuations can change the rendering.
@@ -1456,24 +1492,24 @@ struct Cost {
     }
     unsigned score() const { return 52*jumps+4*lines+indent/2+3*transfers+5*depth; }
 };
-Cost current(FunctionBody &body) {
+Cost current(FunctionBody &body,bool full=false) {
     Cost cost;
     auto count=[&](const BodyRow &r) {
         if (r.kind==Kind::Text) {
             cost.jumps+=r.text.starts_with("goto L");
             cost.transfers+=r.text=="break" || r.text=="continue";
-        } else if (r.op && r.op->destination && !r.has_action() && !r.compact_exit() &&
+        } else if (r.op && r.op->destination && !r.has_action() && (full || !r.compact_exit()) &&
                    !r.op->guard && !r.op->loop_latch && r.region==Form::None &&
                    (r.conditional() || r.op->ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR)) ++cost.jumps;
         if (r.region==Form::BreakIf || r.region==Form::BreakUnless || r.region==Form::ContinueIf)
             ++cost.transfers;
     };
-    const auto size=body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size();
+    const auto size=body.view_size(!full);
     for (std::size_t i=0;i<size;++i) {
-        const auto &r=body.compact_at(body.compact_rows.empty() ? i : body.compact_rows[i]);
+        const auto &r=body.view_at(!full,i);
         cost.line(r.indented);
         count(r);
-        if (r.has_action()) count(body.compact_at(r.inline_action-1));
+        if (!full && r.has_action()) count(body.compact_at(r.inline_action-1));
     }
     return cost;
 }
@@ -1635,17 +1671,8 @@ struct Planner {
         return &s;
     }
 };
-enum class Item : std::uint8_t { Copy, Test, Label, Goto, Status, Break, Continue, Close, Else, Forever, Do, Omit };
-struct Line {
-    unsigned pos,target;
-    Item item;
-    Form form;
-    std::uint8_t level;
-    bool chained=false;
-
-    Line(Item kind,unsigned index,unsigned depth,Form mode=Form::None,unsigned to=none)
-        : pos(index),target(to),item(kind),form(mode),level(static_cast<std::uint8_t>(depth)) {}
-};
+using Item=schedule_detail::LayoutItem;
+using Line=schedule_detail::LayoutLine;
 struct Layout {
     const Graph &g;
     std::vector<Line> lines;
@@ -1657,6 +1684,8 @@ struct Layout {
     unsigned budget;
     unsigned span,limit=none;
     const Planner *plans=nullptr;
+    bool lexical_cases=false;
+    bool flatter_loops=false,tight_guards=false;
 
     Layout(const Graph &graph,unsigned length):g(graph),marked(g.blocks.size()),seen(g.blocks.size()),
             budget(16*static_cast<unsigned>(g.blocks.size())),span(length) {
@@ -1694,6 +1723,7 @@ struct Layout {
 
     bool reaches(unsigned arm,unsigned follow) {
         if (follow==none) return false;
+        if (g.post && g.post->dominates(follow,arm)) return true;
         for (auto u:g.blocks[follow].pred) {
             if (!budget) return true;
             --budget;
@@ -1702,9 +1732,47 @@ struct Layout {
         return false;
     }
 
+    // Only independently entered, private table arms can be written as
+    // cases. Keep their common continuation in its surrounding scope.
+    bool switch_arms(const Block &b,unsigned next,unsigned depth,Loop loop,unsigned nest) {
+        if (!lexical_cases || b.table==none || b.header || depth>=g.ordered_depth) return false;
+        const auto &table=g.tables[b.table];
+        if (table.first<b.first || table.first>b.tail || table.tail!=b.tail) return false;
+        const auto source=g.steps[b.first].block;
+        std::vector<bool> cases(g.blocks.size());
+        for (auto v:table.targets) {
+            const auto &arm=g.blocks[v];
+            if (arm.parent!=source || arm.pred.size()!=1 || arm.pred.front()!=source) return false;
+            cases[v]=true;
+        }
+        std::vector<unsigned> continuation;
+        for (auto v:b.joins) if (!cases[v]) continuation.push_back(v);
+        const auto follow=continuation.empty() ? next : continuation.front();
+        for (auto i=b.first;i<table.first;++i) put(Item::Copy,i,depth);
+        put(Item::Switch,b.tail,depth);
+        lines.back().dispatch=b.table;
+        for (auto v:table.targets) {
+            emit(v,follow,depth+1,{none,follow},nest+1,b.table);
+            if (reaches(v,follow)) {
+                ++cost.transfers;
+                put(Item::CaseBreak,g.blocks[v].tail,depth+1);
+            }
+        }
+        for (auto target:table.external) {
+            put(Item::ExternalCase,b.tail,depth+1,Form::None,target);
+            lines.back().dispatch=b.table;
+            put(Item::ExternalJump,b.tail,depth+1,Form::None,target);
+            lines.back().dispatch=b.table;
+        }
+        put(Item::Close,b.tail,depth);
+        sequence(continuation,next,depth,loop,nest);
+        return true;
+    }
+
     // Private successors can be placed in the arms. Joins stay in their
     // common dominator's scope, in topological order, and are emitted once.
     void branch(const Block &b,unsigned next,unsigned depth,Loop loop,unsigned nest,bool pretest,Planner::Decision hint) {
+        if (switch_arms(b,next,depth,loop,nest)) return;
         unsigned yes=b.yes,no=b.no;
         if (pretest) {
             const bool positive=no==loop.exit;
@@ -1722,6 +1790,13 @@ struct Layout {
         if (no==none) {
             if (left) emit(yes,follow,depth,loop,nest+1);
             else if (yes!=follow) transfer(b.tail,yes,depth,loop);
+        } else if (left && right && depth>=g.ordered_depth) {
+            // Place a terminal arm before the arm that reaches the join.
+            // Its terminal edge cannot need another leap over that arm.
+            const bool taken_first=!reaches(yes,follow) && reaches(no,follow);
+            transfer(b.tail,taken_first ? no : yes,depth,loop,taken_first ? Form::If : Form::Taken);
+            emit(taken_first ? yes : no,none,depth,loop,nest+1);
+            emit(taken_first ? no : yes,follow,depth,loop,nest+1);
         } else if (left && right) {
             // A small terminal arm makes a guard clause. The remaining
             // path can then stay at the current depth.
@@ -1747,8 +1822,9 @@ struct Layout {
         } else if (left || right) {
             const auto arm=left ? yes : no,other=left ? no : yes;
             const auto weight=g.blocks[arm].weight;
-            const bool flat=plans ? hint!=Planner::Nested :
-                            g.shortcut(other) || depth>=5 || weight>span || (weight>8 && (other==loop.head || other==loop.exit));
+            const bool loop_guard=flatter_loops && depth+2>=g.ordered_depth && g.contains_loop[arm];
+            const bool flat=depth>=g.ordered_depth || loop_guard || (plans ? hint!=Planner::Nested :
+                g.shortcut(other) || depth>=5 || weight>span || (weight>8 && (other==loop.head || other==loop.exit)));
             if (!plans && other==follow && depth<5 && weight>span && weight<=384 &&
                 !g.shortcut(other) && other!=loop.head && other!=loop.exit) widen=true;
             if (other==follow && !flat) {
@@ -1789,20 +1865,29 @@ struct Layout {
         return true;
     }
 
-    void emit(unsigned v,unsigned next,unsigned depth,Loop loop,unsigned nest) {
+    void emit(unsigned v,unsigned next,unsigned depth,Loop loop,unsigned nest,unsigned dispatch=none) {
         if (!valid || depth>=layout_levels || nest>160 || seen[v]) { valid=false; return; }
         seen[v]=true;
         const auto &b=g.blocks[v];
         const auto *state=plans ? plans->get(v,next,loop.exit,depth) : nullptr;
-        if (plans && !state) { valid=false; return; }
+        if (plans && !state && g.ordered.empty()) { valid=false; return; }
         const auto hint=state ? state->choice[depth] : Planner::Nested;
         if (b.case_entry) marked[v]=true;
-        put(Item::Label,b.first,depth,Form::None,v);
+        put(dispatch==none ? Item::Label : Item::Case,b.first,depth,Form::None,v);
+        lines.back().dispatch=dispatch;
         if (!b.header) {
             branch(b,next,depth,loop,nest,false,hint);
             return;
         }
         const auto exit=b.after.empty() ? next : b.after.front();
+        if (depth>=g.ordered_depth) {
+            // At the display depth limit this loop retains its explicit
+            // back edges. Only a lexically enclosing loop owns break or
+            // continue in the emitted code.
+            branch(b,exit,depth,loop,nest,false,hint);
+            sequence(b.after,next,depth,loop,nest);
+            return;
+        }
         if (b.joins.empty() && b.yes==v && b.no!=none && b.no==exit && b.end>b.first) {
             put(Item::Do,b.first,depth);
             actions(b,depth+1);
@@ -1828,11 +1913,65 @@ struct Layout {
         sequence(b.after,next,depth,loop,nest);
     }
 
+    // An edge that skips a private terminal arm can test the inverse
+    // condition around that arm. The surrounding loop still owns its
+    // break or continue, and the landing remains if another edge uses it.
+    void guard_exits() {
+        if (g.ordered.empty()) return;
+        std::vector<Line> guarded;
+        std::vector<bool> landings;
+        for (std::size_t i=0;i<lines.size();) {
+            const auto &head=lines[i];
+            if (head.item==Item::Goto &&
+                (head.form==Form::If || head.form==Form::Taken)) {
+                auto at=i+1;
+                while (at<lines.size() && lines[at].level==head.level && lines[at].item==Item::Copy &&
+                       g.steps[lines[at].pos].kind==StepKind::Action) ++at;
+                if (at+1<lines.size() && lines[at].level==head.level && lines[at].form==Form::None &&
+                    (lines[at].item==Item::Break || lines[at].item==Item::Continue ||
+                     (lines[at].item==Item::Copy && g.steps[lines[at].pos].kind==StepKind::Stop)) &&
+                    lines[at+1].item==Item::Label && lines[at+1].target==head.target &&
+                    lines[at+1].level==head.level) {
+                    if (head.level>=g.ordered_depth) {
+                        tight_guards=true;
+                        if (!guarded.empty()) guarded.push_back(head);
+                        ++i;
+                        continue;
+                    }
+                    if (guarded.empty()) {
+                        guarded.reserve(lines.size());
+                        guarded.insert(guarded.end(),lines.begin(),lines.begin()+i);
+                        landings.resize(g.blocks.size());
+                    }
+                    const auto form=head.form==Form::If ? Form::Taken : Form::If;
+                    guarded.emplace_back(Item::Test,head.pos,head.level,form);
+                    for (++i;i<=at;++i) {
+                        guarded.push_back(lines[i]);
+                        ++guarded.back().level;
+                    }
+                    guarded.emplace_back(Item::Close,head.pos,head.level);
+                    landings[head.target]=true;
+                    --cost.jumps;
+                    continue;
+                }
+            }
+            if (!guarded.empty()) guarded.push_back(head);
+            ++i;
+        }
+        if (guarded.empty()) return;
+        for (const auto &line:guarded) if (line.item==Item::Goto) landings[line.target]=false;
+        std::erase_if(guarded,[&](const Line &line) {
+            return line.item==Item::Label && line.target && landings[line.target] && !g.blocks[line.target].case_entry;
+        });
+        lines=std::move(guarded);
+    }
+
     // At this point all incoming edges are known. An else containing
     // exactly one if can share its braces, unless a jump needs the label
     // immediately before that if. Keep the condition's own address.
     void simplify() {
         std::erase_if(lines,[&](const Line &l){return l.item==Item::Label && !marked[l.target];});
+        guard_exits();
         // A path consisting solely of a jump to the common continuation
         // can become empty. Put the useful arm under the inverse test.
         bool omitted=false,chain=false;
@@ -2021,6 +2160,14 @@ struct Layout {
                 ip=call->first;
             }
             if (g.code.transfers.contains(ip)) retained.push_back(ip);
+            // A full guard can still own an original indirect action. Its
+            // verified PC differs from the guard's comparison address.
+            if (r.conditional() && r.op->inline_guard && !g.embedded_transfers.empty()) {
+                const auto embedded=std::ranges::lower_bound(g.embedded_transfers,line.pos,{},
+                    [](const auto &entry) {return entry.first;});
+                if (embedded!=g.embedded_transfers.end() && embedded->first==line.pos)
+                    retained.push_back(embedded->second);
+            }
         }
         if (retained.size()!=g.code.transfers.size()) return false;
         std::sort(retained.begin(),retained.end());
@@ -2248,14 +2395,18 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept,
                              std::span<const FunctionBody::Cleanup> exits) {
     if (!graph.partition(root) || !graph.organize()) return {};
     const auto &code=graph.code;
-    if (old.jumps || old.depth>=3) graph.find_epilogue();
+    const bool compact=graph.ordered.empty();
+    if (compact && (old.jumps || old.depth>=3)) graph.find_epilogue();
+    if (!compact) graph.ordered_joins();
     Layout best(graph,96);
     best.marked[0]=code.ops.begin()->second.non_branch_entry;
     bool changed=best.improve(old) && accept(best);
     bool widen=best.widen;
-    auto consider=[&](unsigned span,bool private_arms=false) {
+    auto consider=[&](unsigned span,bool private_arms=false,bool lexical_cases=false,bool flatter_loops=false) {
         std::optional<Planner> planner;
         Layout other(graph,span);
+        other.lexical_cases=lexical_cases;
+        other.flatter_loops=flatter_loops;
         if (!span) {
             planner.emplace(graph);
             const auto *state=planner->build(0,none,none);
@@ -2269,8 +2420,9 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept,
         const bool better=other.improve(old,limit);
         widen=other.widen;
         if (!better || !accept(other)) return;
+        if (flatter_loops && other.cost.jumps>=best.cost.jumps) return;
         if (private_arms && changed) {
-            other.inline_status(exits);
+            if (compact) other.inline_status(exits);
             const auto &a=other.cost,&b=best.cost;
             if (a.jumps>b.jumps) return;
             // One guard and its close per saved jump. Avoid burying a
@@ -2296,8 +2448,10 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept,
         best.inlined=other.inlined;
         best.paid.swap(other.paid);
         best.cost=other.cost;
+        best.tight_guards=other.tight_guards;
         changed=true;
     };
+    if (!compact && !graph.tables.empty()) consider(96,false,true);
     // A wider arm budget is relevant only if it would change a decision.
     // Compare two topological orders without re-decoding any instruction
     // or recomputing dominance. The first continuation is a free fallthrough.
@@ -2323,7 +2477,7 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept,
         if (!inner.empty() && (!changed || best.cost.jumps)) {
             // Refinement uses the current loop membership. Preserve its
             // best result before moving any exit across the loop boundary.
-            if (changed) {
+            if (changed && compact) {
                 best.inline_status(exits);
                 best.refine(old,exits);
             }
@@ -2335,6 +2489,12 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept,
         }
     }
     if (!changed) return {};
+    if (!compact && best.tight_guards && best.cost.jumps && graph.contains_loop.front()) {
+        // An explicit pre-loop guard can save more transfers inside the
+        // loop by making room for its private breaks at the same depth cap.
+        const auto lexical=std::ranges::any_of(best.lines,[](const auto &line) {return line.item==Item::Switch;});
+        consider(96,false,lexical,true);
+    }
     // One physical epilogue saves no repeated restores. Its shared rule
     // belongs near the top, so price that text before displacing useful
     // rows. Reuse the partition, expression cache and successor order.
@@ -2353,6 +2513,229 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept,
         shortcut=saved;
     }
     return best;
+}
+
+// Full rows keep the original expressions, flag witnesses and instructions.
+// Only scheduling punctuation and explicit transfers are rematerialized.
+bool commit_ordered(const Layout &layout,const schedule_detail::OrderedTopology &topology,
+                    const ir::RowText &render) {
+    const auto &g=layout.g;
+    auto &body=g.body;
+    std::vector<BodyRow> result;
+    std::vector<Item> items;
+    std::vector<FunctionBody::SourceLink> control_sources;
+    std::map<std::uint32_t,unsigned> label_positions;
+    result.reserve(layout.cost.lines);
+    items.reserve(layout.cost.lines);
+    std::vector<unsigned> visible(g.steps.size(),none);
+    std::vector<unsigned> condition_owner;
+    const auto source_edge=[&](BodyRow &row,std::uint32_t pc) {
+        control_sources.push_back({pc,row.source_rows});
+        row.source_rows=static_cast<std::uint32_t>(control_sources.size());
+    };
+    std::vector<std::map<std::uint32_t,std::string>> case_keys(g.tables.size());
+    const auto collect_cases=[](auto &labels,const SwitchTable &table) {
+        for (std::size_t i=0;i<table.targets.size();) {
+            const auto first=i++;
+            const auto target=table.targets[first];
+            while (i<table.targets.size() && table.targets[i]==target) ++i;
+            auto &keys=labels[target];
+            if (!keys.empty()) keys+=",";
+            keys+=std::to_string(first);
+            if (i>first+1) keys+=".."+std::to_string(i-1);
+        }
+    };
+    for (const auto &line:layout.lines) {
+        if (line.item==Item::Omit) continue;
+        const auto &original=g.row(line.pos);
+        BodyRow r{.rva=original.rva,.kind=Kind::Text,.op=nullptr,.text={}};
+        switch (line.item) {
+        case Item::Copy: r=original; break;
+        case Item::Test: break;
+        case Item::Label:
+            r.rva=g.blocks[line.target].ip;
+            r.text="L"+hex_rva(r.rva)+":";
+            break;
+        case Item::Goto: r.text="goto L"+hex_rva(g.blocks[line.target].ip)+";"; break;
+        case Item::Break: r.text="break;"; break;
+        case Item::Continue: r.text="continue;"; break;
+        case Item::Close: r.text="}"; break;
+        case Item::Else: r.text="} else {"; break;
+        case Item::Forever: r.text="while (true) {"; break;
+        case Item::Do: r.text="do {"; break;
+        case Item::Switch: {
+            r=original;
+            const auto &table=g.code.switches.at(r.rva);
+            r.first_case=0;
+            r.text="switch ("+table.selector+" at +0x"+hex_rva(table.compare)+") {";
+            if (table.otherwise) r.text+=" /* default:+0x"+hex_rva(*table.otherwise)+" */";
+            r.compact=false;
+            collect_cases(case_keys[line.dispatch],table);
+            break;
+        }
+        case Item::Case: case Item::ExternalCase: {
+            r.rva=line.item==Item::Case ? g.blocks[line.target].ip : line.target;
+            const auto &labels=case_keys[line.dispatch];
+            const auto at=labels.find(r.rva);
+            if (at==labels.end()) return false;
+            auto keys=at->second;
+            if (keys.find_first_of(",.")!=keys.npos) keys="["+keys+"]";
+            r.text="case "+keys+": /* +0x"+hex_rva(r.rva)+" */";
+            break;
+        }
+        case Item::ExternalJump: r.text="jump_to(image+0x"+hex_rva(line.target)+");"; break;
+        case Item::CaseBreak: r.text="break;"; break;
+        default: return false;
+        }
+        if (line.form!=Form::None) {
+            auto action=std::move(r.text);
+            r=original;
+            r.text.clear();
+            r.structure(line.form);
+            const auto compound=g.steps[line.pos].compound;
+            if (compound!=none) {
+                const auto &test=g.predicates[compound];
+                const bool take=line.form==Form::Taken || line.form==Form::WhileTaken || line.form==Form::Latch;
+                const bool latch=line.form==Form::Latch || line.form==Form::LatchUnless;
+                const bool loop=line.form==Form::While || line.form==Form::WhileTaken;
+                r.text=(latch ? "} while (" : loop ? "while (" : line.chained ? "} else if (" : "if (")+
+                       test.expr[take]+(latch ? ");" : action.empty() ? ") {" : ") "+action);
+                r.compact=false;
+                r.saved_input=test.saved;
+                if (condition_owner.empty()) condition_owner.resize(g.steps.size(),none);
+                for (auto position:test.sources) condition_owner[position]=line.pos;
+            } else if (!action.empty() || line.chained) {
+                auto predicate=render(r);
+                if (!predicate.starts_with("if (") || !predicate.ends_with(") {")) return false;
+                if (!action.empty()) predicate.replace(predicate.size()-1,1,action);
+                r.text=line.chained ? "} else "+predicate : std::move(predicate);
+                r.compact=false;
+            }
+        }
+        r.source_rows=0;
+        if (line.form==Form::None && (line.item==Item::Goto || line.item==Item::Break || line.item==Item::Continue)) {
+            // A projected fall-through has no branch instruction of its
+            // own. Do not attribute it to an ordinary action or to padding.
+            const auto source=g.code.ops.find(topology.continuation_pc[line.pos]);
+            if (source==g.code.ops.end()) return false;
+            r.rva=source->first;
+            const auto kind=source->second.ins.meta.category;
+            source_edge(r,kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR ? r.rva : none);
+        } else if (line.item==Item::Case || line.item==Item::CaseBreak || line.item==Item::ExternalCase) {
+            source_edge(r,none);
+        } else if (line.item==Item::ExternalJump) {
+            source_edge(r,original.rva);
+        }
+        if (line.item==Item::Copy || line.item==Item::Switch || line.form!=Form::None ||
+            (g.steps[line.pos].kind==StepKind::Jump &&
+             (line.item==Item::Goto || line.item==Item::Break || line.item==Item::Continue)))
+            visible[line.pos]=static_cast<unsigned>(result.size());
+        if (line.item==Item::Label || line.item==Item::Case)
+            label_positions.emplace(r.rva,static_cast<unsigned>(result.size()));
+        r.indented=line.level;
+        result.push_back(std::move(r));
+        items.push_back(line.item);
+    }
+
+    // Keep a removed jump on its control edge. A gate can own a private
+    // bridge, and a closing marker can spell an arm's fall-through. When
+    // the scheduled successor is simply adjacent, its physical landing
+    // label carries the edge evidence without annotating an assignment.
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> sources;
+    std::map<std::pair<unsigned,std::uint32_t>,BodyRow> inserted;
+    auto work=schedule_detail::OrderedLayoutBudget::edges_per_instruction*g.steps.size();
+    const auto preserve=[&](unsigned step,std::uint32_t source) {
+        const auto ip=g.code.ops.find(source);
+        if (ip==g.code.ops.end() || !ip->second.direct) return false;
+        const auto real_target=*ip->second.direct;
+        const auto bind_test=[&](unsigned test) {
+            if (!condition_owner.empty() && condition_owner[test]!=none) test=condition_owner[test];
+            if (visible[test]==none || !result[visible[test]].conditional()) return false;
+            source_edge(result[visible[test]],source);
+            return true;
+        };
+        auto before=visible[step];
+        if (before!=none) {
+            if ((items[before]==Item::Goto || items[before]==Item::Break || items[before]==Item::Continue) &&
+                result[before].rva==source) return true;
+            if (bind_test(step)) return true;
+        } else if (step && g.steps[step].kind==StepKind::Skip && g.row(step-1).conditional() && bind_test(step-1)) {
+            return true;
+        }
+        if (before==none && g.steps[step].block!=none) {
+            const auto &block=g.blocks[g.steps[step].block];
+            for (auto pos=step;pos>block.first && work && before==none;) {
+                --work;
+                before=visible[--pos];
+            }
+        }
+        if (before!=none) for (auto pos=before+1;pos<result.size() && work;++pos,--work) {
+            const auto item=items[pos];
+            if (item==Item::Else || item==Item::Close || item==Item::CaseBreak ||
+                ((item==Item::Label || item==Item::Case) && result[pos].rva==real_target)) {
+                source_edge(result[pos],source);
+                return true;
+            }
+            if (item!=Item::Label) break;
+        }
+        if (const auto label=label_positions.find(real_target);label!=label_positions.end()) {
+            source_edge(result[label->second],source);
+            return true;
+        }
+        auto landing=g.steps[step].yes;
+        for (;landing<visible.size() && visible[landing]==none && work;--work) {
+            const auto &s=g.steps[landing];
+            if (s.kind!=StepKind::Jump && s.kind!=StepKind::Skip && g.row(landing).kind!=Kind::SwitchPage)
+                return false;
+            landing=s.yes;
+        }
+        if (landing>=visible.size() || visible[landing]==none) return false;
+        const auto at=visible[landing];
+        auto label=inserted.try_emplace({at,real_target},
+            BodyRow{.rva=real_target,.kind=Kind::Text,.indented=result[at].indented,
+                    .op=nullptr,.text="L"+hex_rva(real_target)+":"}).first;
+        source_edge(label->second,source);
+        return true;
+    };
+
+    if (!condition_owner.empty()) {
+        NativeAnswer evidence;
+        evidence.lines.emplace_back(NativeLine{});
+        const auto include=[&](unsigned owner,unsigned i) {
+            if (visible[owner]==none) return false;
+            evidence.lines.back().has_sources=false;
+            evidence.sources.clear();
+            map_body_row(evidence,g.code,body,g.row(i),false,{});
+            const auto &row=result[visible[owner]];
+            for (auto pc:evidence.sources.front().rvas) sources.emplace_back(row.rva,pc);
+            return true;
+        };
+        for (unsigned i=0;i<condition_owner.size();++i) {
+            const auto owner=condition_owner[i];
+            if (owner!=none && owner!=i && !include(owner,i)) return false;
+        }
+    }
+    for (const auto &[step,ip]:topology.implicit_transfers) if (!preserve(step,ip)) return false;
+    for (unsigned i=0;i<g.steps.size();++i) {
+        const auto &r=g.row(i);
+        if ((g.steps[i].kind==StepKind::Jump || g.steps[i].kind==StepKind::Skip) &&
+            r.kind==Kind::Statement && r.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP && !preserve(i,r.rva)) return false;
+    }
+    for (const auto &[at,ip]:sources) body.ordered_inputs[at].push_back(ip);
+    if (!inserted.empty()) {
+        std::vector<BodyRow> with_landings;
+        with_landings.reserve(result.size()+inserted.size());
+        auto label=inserted.begin();
+        for (unsigned i=0;i<result.size();++i) {
+            while (label!=inserted.end() && label->first.first==i)
+                with_landings.push_back(std::move((label++)->second));
+            with_landings.push_back(std::move(result[i]));
+        }
+        result=std::move(with_landings);
+    }
+    body.ordered_control_sources=std::move(control_sources);
+    body.ordered_rows=std::move(result);
+    return true;
 }
 
 // Layouts reference their input graph until the selected view is
@@ -2558,6 +2941,59 @@ void select_layout(const Image &image,const FunctionCode &code,FunctionBody &bod
         body=std::move(flat);
 }
 } // namespace
+
+bool schedule_detail::order_structured_regions(const Image &image,const FunctionCode &code,FunctionBody &body,
+                                                const ir::RowText &render) {
+    if (body.split_entry) return false;
+    auto old=current(body,true);
+    if (!old.jumps) return false;
+    const auto &rows=body.ordered_rows.empty() ? body.rows : body.ordered_rows;
+    auto topology=ordered_topology(image,code,rows);
+    if (!topology) return false;
+    // A body with only predicates and terminal actions has no statement
+    // region to schedule. Keep the existing guarded-return projection.
+    if (std::ranges::none_of(topology->steps,[](const Step &s) {return s.kind==StepKind::Action;})) return false;
+    Graph graph{image,code,body,{},std::move(topology->steps),rows};
+    graph.embedded_transfers=topology->embedded_transfers;
+    graph.tables=std::move(topology->dispatches);
+    graph.ordered_depth=OrderedLayoutBudget::normal_depth;
+    const auto root=graph.link();
+    if (root==none) return false;
+    Graph combined=graph;
+    Graph::Expressions expressions;
+    combined.expressions=&expressions;
+    combined.ordered_renderer=&render;
+    std::optional<Graph> unchanged;
+    combined.combine(root,unchanged);
+    const auto accept=[&](const Layout &trial) {
+        const auto &candidate=trial.g;
+        const auto &c=trial.cost;
+        if (c.jumps>=old.jumps || c.depth>candidate.ordered_depth ||
+            c.lines>old.lines+(old.jumps-c.jumps) || !trial.keeps_transfers()) return false;
+        std::vector<std::pair<unsigned,unsigned>> anchored;
+        std::vector<std::pair<unsigned,unsigned>> display_pages;
+        for (const auto &table:candidate.tables) {
+            for (auto target:table.targets) anchored.emplace_back(target,candidate.blocks[target].first);
+            if (table.fallback!=none) {
+                const auto block=candidate.steps[table.fallback].block;
+                if (block==none) return false;
+                anchored.emplace_back(block,table.fallback);
+            }
+        }
+        for (const auto &line:trial.lines) if (line.item==Item::Switch) {
+            const auto &table=candidate.tables[line.dispatch];
+            display_pages.emplace_back(table.first,table.tail);
+        }
+        return preserves_ordered_paths(candidate.steps,root,trial.lines,candidate.blocks.size(),anchored,display_pages);
+    };
+    const auto layout=choose(graph,root,old,accept,{});
+    if (!combined.predicates.empty()) {
+        const auto lazy=choose(combined,root,old,accept,{});
+        if (lazy && (!layout || (lazy->cost.jumps<=layout->cost.jumps && lazy->cost.score()<layout->cost.score())) &&
+            commit_ordered(*lazy,*topology,render)) return true;
+    }
+    return layout && commit_ordered(*layout,*topology,render);
+}
 
 void layout_branches(const Image &image,const FunctionCode &code,FunctionBody &body,bool go) {
     select_layout(image,code,body,go);

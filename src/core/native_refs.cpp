@@ -15,6 +15,7 @@
 #include "native_xref_probes.hpp"
 #include "native_xref_ahead.hpp"
 #include "native_switch.hpp"
+#include "cfg/settled_dispatch.hpp"
 #include "native_noreturn.hpp"
 #include "dfa/mapped_file.hpp"
 #include "dfa/sha256.hpp"
@@ -390,8 +391,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     std::vector<ApxSite> apx_sites;
     std::unordered_set<std::uint64_t> extra_edges;
     std::unordered_set<std::uint32_t> table_sites;
-    struct SwitchProof { std::uint32_t begin,jump; bool partial; };
-    std::vector<SwitchProof> switch_proofs;
+    SettledDispatch switches;
     struct DeferredSwitch { std::uint32_t ip; std::size_t site; std::uint32_t version=0; };
     std::vector<DeferredSwitch> deferred_switches;
     // A page update schedules all jumps on that page, even if the new
@@ -575,9 +575,9 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         // Leave this site eligible for independent register resolution.
         const bool publish=!table->roots_only;
         if (publish) {
-            switch_proofs.push_back({table->proof_start,jump,table->partial_paths});
+            switches.remember(jump,*table);
             if constexpr (!one_region) {
-                if (!retry && switch_proofs.size()==1) ahead.start(image,facts);
+                if (!retry && switches.sites.size()==1) ahead.start(image,facts);
             }
             table_sites.insert(jump);
         }
@@ -1011,9 +1011,14 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             targets.erase(std::unique(targets.begin(),targets.end()),targets.end());
             return targets==indexed.targets;
         };
-        for (const auto &[first,jump,partial]:switch_proofs) {
+        for (auto &proof:switches.sites) proof.alternate=last_entry(proof.begin,proof.jump);
+        if (flow.available()) switches.review(image,flow,visited,slots,previous);
+        for (const auto &proof:switches.sites) {
             if (!(++poll&255)) Request::check();
-            const auto alternate=last_entry(first,jump);
+            const auto first=proof.begin,jump=proof.jump;
+            const auto partial=proof.partial;
+            const auto alternate=proof.alternate;
+            if (proof.closed) continue;
             if ((partial || alternate) && !recheck_switch(first,jump,alternate)) ++stats.unresolved_jumps;
         }
     } catch (const xref::BitmapStorageError &) {

@@ -2,7 +2,9 @@
 
 伪代码里的 `$` 表示十六进制位移，例如 `[rsp+$20]` 表示栈指针加 32 字节。地址、RVA、位掩码和魔数沿用 `0x`。原始 `--asm` 和命令行地址输入不变。
 
-v0.7.0 中，`--explain` 的 `v0` 等短名表示有指令依据的局部值。切片默认用表达式和逐行的分支简记，`--detail=full` 可展开。批量读取可用 `dfa FILE --session=refs`，每页用 [expand_session.py](tools/expand_session.py) 还原普通 JSON v2。参见[命令行约定](docs/CLI.md)。
+v0.8.0 的 `--explain=entry --detail=full` 会把可验证的分支和循环整理成条件块、`break`、`continue` 和局部 `switch`。共享出口等位置仍可能保留 `goto`。合并后的表达式可用 `--source-map=full --json` 逐行核对来源。标有 `[possible]` 的调用目标仍需满足行内条件。
+
+`--explain` 的 `v0` 等短名表示有指令依据的局部值。切片默认用表达式和逐行的分支简记，`--detail=full` 可展开。批量读取可用 `dfa FILE --session=refs`，每页用 [expand_session.py](tools/expand_session.py) 还原普通 JSON v2。参见[命令行约定](docs/CLI.md)。
 
 首次查看函数可用 `dfa FILE --explain=context:entry --budget=tokens:240 --json`，同时取得摘要、局部字段证据、调用和数据引用。预算按行估计，实际 Token 可能更多。用返回的 `next` 续读。v0.5.0 的搜索使用 CPU，旧脚本请移除加速器选项。详见[一次了解函数](docs/CLI.md#一次了解函数)。
 

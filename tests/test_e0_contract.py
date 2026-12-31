@@ -96,18 +96,32 @@ def check(exe, root):
     full = run(*opts, "--detail=full")
     assert folded["lines"] and folded["lines"] == full["lines"] and "detail=full" in folded["scope"], folded
     assert folded["next"] == full["next"] == {"skip": 30}
-    assert not run("--native-skip=121", "--explain=entry")["lines"]
-    view = ["--explain=entry", "--detail=full", "--native-limit=80"]
-    rows = run(*view, "--source-map=full")["lines"]
-    delta = run(*view, "--source-map=delta")["lines"]
-    assert len(rows) == len(delta) >= 5
-    coords = []
-    for a, b in zip(rows, delta):
-        assert a["text"] == b["text"] and len(a["src"]) <= 16
-        physical = [[int(ip, 16) for ip in slot] for slot in a["src"]]
-        assert decode_delta(b) == physical
-        coords.extend(physical)
+
+    def source_rows():
+        view = ["--explain=entry", "--detail=full", "--native-limit=80"]
+        rows = run(*view, "--source-map=full")["lines"]
+        delta = run(*view, "--source-map=delta")["lines"]
+        assert len(rows) == len(delta)
+        coords = []
+        for a, b in zip(rows, delta):
+            assert a["text"] == b["text"] and len(a["text"].splitlines()) == len(a["src"]) <= 16
+            physical = [[int(ip, 16) for ip in slot] for slot in a["src"]]
+            assert decode_delta(b) == physical
+            coords.extend(physical)
+        return rows, coords
+
+    # Each pair of additions now shares one row. Both PCs must survive
+    # in order, including across packed groups, up to the final RET.
+    _, coords = source_rows()
+    assert coords == [[0x1000 + 8*i, 0x1004 + 8*i] for i in range(60)] + [[0x11e0]]
+    assert not run("--native-skip=61", "--explain=entry")["lines"]
+
+    # Observable stores keep the original 80 single-PC pagination check.
+    put("48894308 " * 120 + "c3", "c3")
+    rows, coords = source_rows()
+    assert len(rows) >= 5
     assert coords == [[0x1000 + 4*i] for i in range(80)]
+    assert not run("--native-skip=121", "--explain=entry")["lines"]
     first, second, summary = run("--session=full", commands=b"list functions,sort=size 1\nnext\nlist summary:@sym:1\n")
     assert first["lines"] + second["lines"] == run("--list=functions", "--sort=size")["lines"]
     assert "Win64" in summary["lines"][0]["text"] and summary["lines"][0]["at"] == "0x1000"

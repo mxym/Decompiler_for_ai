@@ -160,6 +160,11 @@ struct SwitchFacts {
     void clear_walk();
     bool exits_only(std::span<const std::uint32_t> targets) const;
 };
+// Re-prove every subscript in one runtime extent after all global
+// predecessors are fixed. Return the decoded starts for the entry audit.
+bool verified_switch_body(const Image &,std::uint32_t start,std::uint32_t end,
+                          const std::map<std::uint32_t,SwitchTable> &,std::vector<std::uint8_t> &,
+                          unsigned &work);
 // The reverse index sees a single ordered table before visiting its arms.
 bool closed_switch_loop(const Image &,std::uint32_t start,std::uint32_t jump,SwitchTable &table,SwitchFacts *facts);
 // An unknown tail can still separate a local call preparation from

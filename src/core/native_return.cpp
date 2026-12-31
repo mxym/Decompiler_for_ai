@@ -945,7 +945,7 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
     if (index.empty()) for (std::size_t i=0;i<size;++i) index.push_back(i);
     std::erase_if(index,[&](std::size_t i){return std::binary_search(skip.begin(),skip.end(),i);});
 }
-void trim_jumps(const Image &image,const FunctionCode &code,FunctionBody &body);
+void trim_jumps(const Image &image,const FunctionCode &code,FunctionBody &body,bool compact_only=false);
 
 bool closed_tables(const Image &image,const FunctionCode &code) {
     if (code.switches.empty()) return true;
@@ -1019,18 +1019,18 @@ void compact_results(const Image &image,const FunctionCode &code,FunctionBody &b
 }
 
 namespace {
-void trim_jumps(const Image &image,const FunctionCode &code,FunctionBody &body) {
+void trim_jumps(const Image &image,const FunctionCode &code,FunctionBody &body,bool compact_only) {
     auto &index=body.compact_rows;
     if (!index.empty()) body.has_short_assembly=false;
     std::size_t count=0;
     for (auto current:index) {
-        const auto &ret=body.rows[current];
+        const auto &ret=body.compact_at(current);
         // Sharing a detached failure return can leave a jump directly
         // to the next visible row. Remove the pair only if the jump
         // owns that label and neither address carries an annotation.
         if (count && ret.kind==Kind::Text && ret.text.starts_with('L') && ret.text.ends_with(':') &&
             index[count-1]+1<current) {
-            const auto &prior=body.rows[index[count-1]];
+            const auto &prior=body.compact_at(index[count-1]);
             const bool signature=prior.rva==code.ops.begin()->first && image.project &&
                 image.project->return_width(prior.rva) && image.project->comment(prior.rva).empty() &&
                 !code.transfers.contains(prior.rva);
@@ -1047,9 +1047,15 @@ void trim_jumps(const Image &image,const FunctionCode &code,FunctionBody &body) 
         const bool jump=ret.kind==Kind::Statement && ret.result_bits &&
                         ret.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP && !ret.inline_action;
         if (count && jump && !ret.op->incoming && !anchored(image,code,ret.rva)) {
-            auto &row=body.rows[index[count-1]];
+            auto &row=body.compact_at(index[count-1]);
             if (row.compact_count==1 && is_result(row,ret,ret.result_bits) && !anchored(image,code,row.rva)) {
-                row.result_bits=ret.result_bits;
+                if (compact_only) {
+                    auto result=row;
+                    result.result_bits=ret.result_bits;
+                    result.text.clear();
+                    index[count-1]=body.rows.size()+body.alternatives.size();
+                    body.alternatives.push_back(std::move(result));
+                } else row.result_bits=ret.result_bits;
                 continue;
             }
         }
@@ -1076,6 +1082,7 @@ std::string status_return(const BodyRow &write,ZydisRegister forwarded) {
 void inline_cleanups(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const FunctionBody::Cleanup> cleanups) {
     std::vector<std::size_t> skip;
+    std::map<std::size_t,std::size_t> replacement;
     for (const auto &exit:cleanups) {
         if (exit.sites.empty()) continue;
         auto action=exit.write;
@@ -1088,7 +1095,14 @@ void inline_cleanups(const Image &image,const FunctionCode &code,FunctionBody &b
             body.alternatives.push_back({.rva=write.rva,.kind=Kind::Text,.saved_input=write.saved_input,.op=nullptr,
                 .text=status_return(write)});
         }
-        for (auto site:exit.sites) set_exit(body.rows[site],write,static_cast<U32>(action+1));
+        for (auto site:exit.sites) {
+            // The chosen compact layout must leave the full branch and cleanup intact.
+            auto row=body.rows[site];
+            set_exit(row,write,static_cast<U32>(action+1));
+            row.text.clear();
+            replacement[site]=body.rows.size()+body.alternatives.size();
+            body.alternatives.push_back(std::move(row));
+        }
         if (exit.keep_label) continue;
         skip.push_back(exit.label);
         if (!exit.fall) {
@@ -1098,9 +1112,12 @@ void inline_cleanups(const Image &image,const FunctionCode &code,FunctionBody &b
     }
     if (body.compact_rows.empty())
         for (std::size_t i=0;i<body.rows.size();++i) body.compact_rows.push_back(i);
-    if (skip.empty()) return;
-    std::sort(skip.begin(),skip.end());
-    std::erase_if(body.compact_rows,[&](std::size_t i){return std::binary_search(skip.begin(),skip.end(),i);});
-    trim_jumps(image,code,body);
+    if (!skip.empty()) {
+        std::sort(skip.begin(),skip.end());
+        std::erase_if(body.compact_rows,[&](std::size_t i){return std::binary_search(skip.begin(),skip.end(),i);});
+    }
+    for (auto &id:body.compact_rows)
+        if (const auto site=replacement.find(id);site!=replacement.end()) id=site->second;
+    if (!skip.empty()) trim_jumps(image,code,body,true);
 }
 } // namespace dfa::native

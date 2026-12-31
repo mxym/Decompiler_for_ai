@@ -400,6 +400,15 @@ def mingw_split():
 def check_split(exe, path):
     data = mingw_split()
     path.write_bytes(data)
+    # A reusable physical listing may contain a direct branch only to
+    # a later cold piece. Link its target even before the first cold PC.
+    def check_replay():
+        for cmd in ("explain detail=full 1000 60", "explain 1000 60"):
+            baseline, = run(exe, path, [cmd])
+            _, after, _, again = run(exe, path, ["calls 1000", cmd, "asm func:1000 60", cmd])
+            assert baseline == after == again, (cmd, baseline, after, again)
+
+    check_replay()
     commands = ["handlers 1000", "calls 1000", "calls 1050", "handlers 1050",
                 "calls direct:1050 3", "calls direct:1000 1 1", "handlers 1000", "calls 1000"]
     hot, first, second, cold, direct, page, again, replay = run(exe, path, commands)
@@ -413,6 +422,8 @@ def check_split(exe, path):
         trial = data.copy()
         trial[index] = value
         path.write_bytes(trial)
+        if index == 0x4c6:  # mismatched inherited SAVE_NONVOL
+            check_replay()
         hot, cold = run(exe, path, ["calls 1000", "calls 1050"])
         assert not hot["lines"] and "function +0x1000" not in cold["scope"], (index, hot, cold)
 

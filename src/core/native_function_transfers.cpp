@@ -417,9 +417,15 @@ std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &f
         (ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR && ins.meta.category!=ZYDIS_CATEGORY_CALL)) return bindings;
     xref::FilePointers slots(image);
     xref::PointerReturns inputs;
-    if (!xref::callback_inputs(image,slots,range.start,site,inputs)) return bindings;
+    const bool common_inputs=xref::callback_inputs(image,slots,range.start,site,inputs);
+    // A known caller input can pick a different first dispatch from the
+    // one reached on another entry path. Ask the existing caller-specific
+    // summary for that exact site, even when the entry-wide proof failed.
+    if (!common_inputs && (!inputs.count || inputs.site==UINT32_MAX || site<range.start ||
+        site-range.start>=xref::PointerReturns::body_bytes || image.dump || image.is_macho() ||
+        image.go_code(range.start))) return bindings;
     const auto &v=inputs.values[0];
-    const bool capture=inputs.count==1 && !inputs.optional && v.base==xref::ReturnedPointer::Base::Input &&
+    const bool capture=common_inputs && inputs.count==1 && !inputs.optional && v.base==xref::ReturnedPointer::Base::Input &&
         v.reg==1 && (v.offset[0]==0 || v.offset[0]==8) && !image.symbols && !image.go_code(range.start);
     const bool record=capture && v.depth==1 && !v.offset[1];
     const bool nested=capture && (v.depth==3 || v.depth==4) && !v.offset[v.depth] &&
@@ -438,7 +444,8 @@ std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &f
         if (row.text=="call") {
             const auto calls=flow.call_cases(caller,row.rva,{});
             if (!calls.callback || calls.jump!=site) continue;
-            for (const auto &choice:calls.rows) bindings.push_back({choice.target,row.rva,ZYDIS_REGISTER_NONE,calls.optional});
+            for (const auto &choice:calls.rows)
+                bindings.push_back({choice.target,row.rva,ZYDIS_REGISTER_NONE,calls.optional || !common_inputs});
         } else if (const auto *code=flow.body_listing(caller,true)) {
             if (nested) nested_callbacks(image,*code,home->first,row.rva,range.start,
                                          std::span(v.offset).first(v.depth),bindings);
@@ -447,6 +454,104 @@ std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &f
         }
     }
     return bindings;
+}
+
+std::vector<xref::CallbackWriteTarget> xref::observed_callback_writes(
+        const Image &image,FlowSession &flow,FlowRange range,std::uint32_t site,const CallerLookup &lookup,bool *partial) {
+    if (partial) *partial=false;
+    // Charge a bounded number of physical writer sites and decoded bodies
+    // per explicit selection. These limits do not affect a default view.
+    std::vector<CallbackWriteTarget> targets;
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!intel_decoder().read(image.at(site,true),ins,args) || ins.operand_count_visible!=1 ||
+        ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || args[0].size!=64 ||
+        (ins.mnemonic!=ZYDIS_MNEMONIC_CALL && ins.mnemonic!=ZYDIS_MNEMONIC_JMP) || ins.raw.imm[0].is_relative)
+        return targets;
+    PointerSource source;
+    if (args[0].type==ZYDIS_OPERAND_TYPE_REGISTER) source.reg=gpr_number(args[0].reg.value);
+    else if (indexed_pointer(ins,args[0]) && args[0].mem.index==ZYDIS_REGISTER_NONE)
+        source.table=true;
+    if (!source.table && source.reg<0) return targets;
+    const auto *reader=flow.body_listing(range,true);
+    if (!reader || reader->overlapping || reader->resume || reader->ops.size()>peer_instruction_limit ||
+        !std::ranges::binary_search(reader->ops,site,{},&FlowInstruction::ip)) return targets;
+    FilePointers slots(image);
+    DispatchInput info;
+    {
+        CFGIncoming incoming;
+        incoming.build(range.start,reader->ops,reader->switches,reader->jumps,reader->call_entries);
+        CFGCursor cursor(incoming,reader->ops);
+        auto path=transfer_paths(image,cursor);
+        std::string origin;
+        const auto result=path.resolve(image,slots,site,source,&origin,range.start,&info,nullptr,
+                                       /*group_offsets=*/true,{},/*extended_stack=*/true,/*observe_getter=*/true);
+        if (partial && info.getter_limited) *partial=true;
+        if ((!info.initial.count && !info.getter_call) || !result.values.empty() || !result.imports.empty()) return targets;
+    }
+    const auto incomplete=[&] { if (partial) *partial=true; };
+    std::map<std::uint32_t,bool> entry_witnesses;
+    auto retain=[&](CallbackWriteTarget target) {
+        if (target.needs_call_witness) {
+            const auto [seen,fresh]=entry_witnesses.try_emplace(target.target,false);
+            if (fresh) {
+                const auto refs=lookup(target.target);
+                if (refs.limited || !refs.error.empty()) incomplete();
+                seen->second=std::ranges::any_of(refs.lines,[&](const auto &reference) {
+                    if (reference.text!="call") return false;
+                    ZydisDecodedInstruction call;
+                    return intel_decoder().read(image.at(reference.rva,true),call,nullptr) &&
+                        call.mnemonic==ZYDIS_MNEMONIC_CALL && call.raw.imm[0].is_relative &&
+                        std::int64_t(reference.rva)+call.length+call.raw.imm[0].value.s==target.target &&
+                        image.readonly_section(reference.rva,call.length,true) && image.loader_unchanged(reference.rva,call.length);
+                });
+            }
+            if (!seen->second) return;
+        }
+        targets.push_back(std::move(target));
+    };
+    if (info.getter_call) {
+        const auto home=image.function_range(info.getter_entry);
+        if (!home || home->first!=info.getter_entry || home->second<=home->first ||
+            home->second-home->first>CallbackWriteBudget::body_bytes) {incomplete();return targets;}
+        const auto &body=flow.catalog_listing({home->first,home->second});
+        if (body.overlapping || body.resume || body.ops.size()>peer_instruction_limit) {incomplete();return targets;}
+        bool limited=false;
+        for (auto &target:returned_callback_writes(image,slots,body,info,limited)) retain(std::move(target));
+        if (limited) incomplete();
+        return targets;
+    }
+    const auto writers=lookup(info.initial.root);
+    if (writers.limited || !writers.error.empty()) incomplete();
+    std::vector<std::uint32_t> seen_writers;
+    unsigned remaining=CallbackWriteBudget::body_bytes;
+    for (const auto &row:writers.lines) {
+        if (row.text!="write" && row.text!="memory") continue;
+        const auto reg=callback_writer_register(image,info.initial.root,row.rva);
+        if (reg<0) continue;
+        if (std::ranges::find(seen_writers,row.rva)!=seen_writers.end()) continue;
+        if (seen_writers.size()==CallbackWriteBudget::sites) {incomplete();break;}
+        seen_writers.push_back(row.rva);
+        const auto home=image.function_home(row.rva);
+        if (!home || home->second<=home->first || home->second-home->first>remaining) {incomplete();continue;}
+        remaining-=home->second-home->first;
+        const auto &body=flow.catalog_listing({home->first,home->second});
+        if (body.overlapping || body.resume || body.ops.size()>peer_instruction_limit ||
+            !std::ranges::binary_search(body.ops,row.rva,{},&FlowInstruction::ip)) {incomplete();continue;}
+        if (superseded_callback_write(image,body,info.initial.root,row.rva)) continue;
+        CFGIncoming incoming;
+        incoming.build(home->first,body.ops,body.switches,body.jumps,body.call_entries);
+        CFGCursor cursor(incoming,body.ops);
+        auto path=transfer_paths(image,cursor);
+        if (auto target=observed_callback_write(image,slots,path,info.initial,row.rva,reg)) retain(std::move(*target));
+        else {
+            bool limited=false;
+            for (auto &target:published_callback_writes(image,slots,body,home->first,info.initial,row.rva,reg,limited))
+                retain(std::move(target));
+            if (limited) incomplete();
+        }
+    }
+    return targets;
 }
 
 // Construct predecessor records only for the function being read. Indirect
@@ -668,7 +773,8 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                     receiver_operand=ins.address_width==64 && (v.type==ZYDIS_OPERAND_TYPE_REGISTER ||
                         (v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.mem.index==ZYDIS_REGISTER_NONE &&
                          gpr_number(v.mem.base)>=0));
-                    const bool evidence=jump || (render && image.is_elf() && !elf_class_bindings(image).empty()) ||
+                    const bool evidence=jump || (render && image.is_elf() &&
+                        (!elf_class_bindings(image).empty() || !elf_relative_pointers(image).empty())) ||
                         (!image.symbols && (image.xref_dirs.relocations.present ||
                         image.xref_dirs.exports.present || image.import_directory.present));
                     field_candidate=!jump && evidence && image.xref_dirs.exports.present && ops.size()<=512;
@@ -745,7 +851,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                     notes[op.ip].text+=" ; import "+image.import_slot_name(info.global)+" (ABI)";
                     if (info.spill) notes[op.ip].text+=spill_condition;
                 } else if (result.values.empty() && result.imports.empty() && (info.receiver>=0 || info.getter || info.constructor || info.nested || info.descriptor[0] ||
-                    info.instance || (info.global && image.xref_dirs.exports.present) ||
+                    info.instance || info.initial.count || (info.global && image.xref_dirs.exports.present) ||
                     (field_candidate && !info.global && !info.compared && !info.relative)) &&
                     origin.find(" or ")==std::string::npos) {
                     auto evidence=info.global ? xref::callback_writes(image,slots,info,&preview) :

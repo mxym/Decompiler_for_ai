@@ -27,7 +27,7 @@ struct ReturnedPointer {
 };
 struct PointerReturns {
     // Shared limits for a helper proof and its optional second dispatch.
-    static constexpr unsigned instructions=128,preview_targets=4;
+    static constexpr unsigned instructions=128,body_bytes=512,preview_targets=4;
     std::array<ReturnedPointer,8> values;
     unsigned count=0;
     // In callback mode every recorded value reaches the same inner site.
@@ -48,6 +48,12 @@ struct StoreQuery {
     std::int64_t displacement=0;
     int alias=-1; // proven incoming copy of the receiver
     const std::array<std::int64_t,16> *stack=nullptr;
+    // A local initializer candidate can be contradicted before a
+    // helper reaches a summarizable return.
+    bool *observed_write=nullptr;
+    // In evidence-only mode, these offsets express incoming copies of
+    // one field address. INT64_MIN denotes an unrelated register.
+    const std::array<std::int64_t,16> *observed_field=nullptr;
 };
 struct StoreDefinition {
     std::uint32_t ip,flags;
@@ -58,6 +64,8 @@ bool callback_inputs(const Image &image,FilePointers &slots,std::uint32_t entry,
 bool pointer_returns(const Image &image,FilePointers &slots,std::uint32_t ip,const ZydisDecodedInstruction &call,
                      TransferTargets &out,PointerReturns &result,const ScalarInput &input,bool callback=false,
                      const StoreQuery *store=nullptr);
+bool observed_member_write(const Image &,FilePointers &,std::uint32_t call,
+                           const std::array<std::int64_t,16> &aliases,unsigned &work);
 // Resume only across the already resolved first callback. Its targets must
 // all have a verified, read-only normal-return footprint.
 bool callback_after(const Image &,FilePointers &,std::uint32_t ip,const ZydisDecodedInstruction &,

@@ -1,5 +1,6 @@
 #include "native_dispatch_registers.hpp"
 #include "native_dispatch_targets.hpp"
+#include "native_function.hpp"
 #include "native_transfer_walk.hpp"
 #include <map>
 
@@ -314,6 +315,79 @@ std::string callback_writes(const Image &image,FilePointers &slots,const Dispatc
     note+=external;
     if (group.abi) note+=" (Win64 ABI)";
     return note;
+}
+
+int callback_writer_register(const Image &image,std::uint32_t slot,std::uint32_t write) {
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!intel_decoder().read(image.at(write,true),ins,args) || ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+        ins.operand_count_visible!=2 || args[0].size!=64 || args[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        args[1].size!=64 || (args[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+        static_address(image,write,ins,args[0])!=slot || !image.readonly_section(write,ins.length,true) ||
+        !image.loader_unchanged(write,ins.length)) return -1;
+    const auto reg=gpr_number(args[1].reg.value);
+    return reg!=4 ? reg : -1;
+}
+
+bool superseded_callback_write(const Image &image,const FlowListing &body,std::uint32_t slot,std::uint32_t write) {
+    auto op=std::ranges::lower_bound(body.ops,write,{},&FlowInstruction::ip);
+    if (op==body.ops.end() || op->ip!=write) return false;
+    auto next=op->ip+op->length;
+    // This writer cannot leave a value for a later invocation if the
+    // same straight-line path overwrites it before any possible read.
+    for (unsigned n=0;++op!=body.ops.end() && n<CallbackWriteBudget::followup_instructions;++n) {
+        if (op->ip!=next || op->flow!=Flow::Next) break;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data(image.at(op->ip,true),ins,args) || ins.length!=op->length ||
+            !image.readonly_section(op->ip,ins.length,true) || !image.loader_unchanged(op->ip,ins.length)) break;
+        for (const auto &operand:std::span(args,ins.operand_count)) {
+            if (operand.type!=ZYDIS_OPERAND_TYPE_MEMORY || operand.mem.type!=ZYDIS_MEMOP_TYPE_MEM) continue;
+            const auto addr=static_address(image,op->ip,ins,operand);
+            const bool read=operand.actions&ZYDIS_OPERAND_ACTION_MASK_READ;
+            if (!addr) {
+                if (read && !(frame_slot(operand,ins.address_width) && operand.mem.base==ZYDIS_REGISTER_RSP)) return false;
+                continue;
+            }
+            if (std::uint64_t(*addr)>=std::uint64_t(slot)+8 ||
+                std::uint64_t(*addr)+(operand.size+7u)/8<=slot) continue;
+            if (read) return false;
+            if ((operand.actions&ZYDIS_OPERAND_ACTION_WRITE) && !(operand.actions&ZYDIS_OPERAND_ACTION_CONDWRITE))
+                return true;
+        }
+        next+=op->length;
+    }
+    return false;
+}
+
+std::optional<CallbackWriteTarget> callback_write_target(const Image &image,std::uint32_t write,
+                                                        std::uint32_t target,std::string condition) {
+    const bool needs_entry=!dispatch_entry(image,target);
+    if (needs_entry && (image.runtime_piece(target) || !image.readonly_section(target,1,true))) return {};
+    return CallbackWriteTarget{write,target,std::move(condition),needs_entry};
+}
+
+std::optional<CallbackWriteTarget> observed_callback_write(const Image &image,FilePointers &slots,
+                                                          const TransferPaths &writer,const InitialPointerPath &path,
+                                                          std::uint32_t write,int reg) {
+    if (!path.count || image.dump || image.is_macho() || !data_slot(image,slots,path.root)) return {};
+    const auto value=writer.exact_register(image,write,static_cast<unsigned>(reg));
+    auto pointer=value ? image.from_va(*value) : std::nullopt;
+    if (!pointer || !*pointer) return {};
+    auto condition="[possible] if write +0x"+hex_rva(write)+" to [+0x"+hex_rva(path.root)+
+                   "]=+0x"+hex_rva(*pointer)+" retained";
+    for (unsigned i=0;i<path.count;++i) {
+        const auto address=std::int64_t(*pointer)+path.offsets[i];
+        if (address<=0 || address+8>image.pe.image_size) return {};
+        const auto slot=static_cast<std::uint32_t>(address);
+        pointer=slots.mapped(slot);
+        if (!pointer) {
+            pointer=writer.installed_pointer(image,slots,slot,write);
+            if (!pointer) return {};
+            condition+=" and load [+0x"+hex_rva(slot)+"] reads +0x"+hex_rva(*pointer);
+        }
+    }
+    return callback_write_target(image,write,*pointer,std::move(condition));
 }
 } // namespace xref
 } // namespace dfa::native

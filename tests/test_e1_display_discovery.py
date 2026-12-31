@@ -181,8 +181,17 @@ def check(exe, root):
     rendered = body(query(elf, "--explain=entry", "--detail=full", "--native-limit=40")).lower()
     assert "select(sf != of, mem32[rdx], eax)" in rendered and "u8(!zf)" in rendered and "asm {" not in rendered, rendered
 
-    self_copy = bytes.fromhex("48 83 ec 28 89 7c 24 1c 8b 44 24 1c 89 44 24 1c 31 c0 48 83 c4 28 c3")
-    elf.write_bytes(linux_function(self_copy))
+    spill = bytes.fromhex("48 83 ec 28 89 7c 24 1c")
+    reload_copy = bytes.fromhex("8b 44 24 1c 89 44 24 1c 31 c0 48 83 c4 28 c3")
+    elf.write_bytes(linux_function(spill + reload_copy))
+    result = query(elf, "--explain=entry", "--detail=full", "--native-limit=40", "--source-map=full")
+    rendered = body(result).lower()
+    assert "[rsp+$1c]=edi;\neax=edi;\n[rsp+$1c]=eax;" in rendered, rendered
+    assert result["lines"][0]["src"][:3] == [["0x1004"], ["0x1004", "0x1008"], ["0x100c"]], result
+
+    # INC EDI invalidates forwarding. The original reload and store must
+    # both remain visible even though their stack addresses match.
+    elf.write_bytes(linux_function(spill + bytes.fromhex("ff c7") + reload_copy))
     rendered = body(query(elf, "--explain=entry", "--detail=full", "--native-limit=40")).lower()
     assert "eax=[rsp+$1c]" in rendered and "[rsp+$1c]=eax" in rendered, rendered
     raw = body(query(elf, "--asm=func:entry", "--native-limit=40")).lower()

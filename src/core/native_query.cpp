@@ -1494,6 +1494,15 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             return native::no_call_page();
         if (list_mappings || select_mapping) {
             if (!flow) flow.emplace(image);
+            auto unresolved_target=[&] {
+                return "; unresolved indirect target at +0x"+native::hex_rva(*rva);
+            };
+            auto qualify_target=[&](NativeAnswer &result,const std::string &condition) {
+                // Keep the premise on the selected page, including a
+                // one-row continuation with no surrounding scope.
+                for (auto &line:result.lines) line.text=condition+" "+line.text;
+                result.scope+=unresolved_target();
+            };
             const auto map=flow->dispatch_mappings(*selected,*rva);
             const auto entries=map.rows;
             if (entries.empty()) {
@@ -1512,7 +1521,38 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                             return std::move(*page);
                     }
                     const auto rows=native::callback_bindings(image,*flow,*selected,*rva,lookup);
-                    if (rows.empty()) return selection_error("no conditional mappings at this transfer");
+                    if (rows.empty()) {
+                        // Only an explicit mapping lookup may ask the
+                        // reference index for possible callback writers.
+                        bool partial=false;
+                        const auto writes=native::xref::observed_callback_writes(image,*flow,*selected,*rva,lookup,&partial);
+                        const std::string note=partial ? "; partial writer coverage" : "";
+                        if (writes.empty()) return selection_error("no conditional mappings at this transfer"+note);
+                        if (list_mappings) {
+                            answer.scope="conditional callback targets by write RVA"+unresolved_target()+note;
+                            for (const auto &row:std::span(writes).subspan(std::min<std::size_t>(skip,writes.size()))) {
+                                if (answer.lines.size()==limit) {answer.limited=true;break;}
+                                answer.lines.push_back({row.target,"write +0x"+native::hex_rva(row.write)+" "+row.condition});
+                            }
+                            return answer;
+                        }
+                        const auto matches=[&](const auto &row){return row.write==caller_value;};
+                        const auto found=std::find_if(writes.begin(),writes.end(),matches);
+                        if (found==writes.end()) return selection_error("no matching write at this transfer"+note);
+                        if (std::find_if(std::next(found),writes.end(),matches)!=writes.end())
+                            return selection_error("ambiguous write at this transfer"+note);
+                        const auto target=native::hex_rva(found->target);
+                        auto child=request;
+                        child.location=target;
+                        child.reader_entries={};
+                        child.selected_reader=0;
+                        auto result=query_image(image,path,child,limit,history,flow,eh,exceptions,index,lookup);
+                        if (result.error.empty()) {
+                            qualify_target(result,found->condition);
+                            result.scope+=note;
+                        }
+                        return result;
+                    }
                     auto describe=[&](const native::CallbackBinding &row,bool selected_target=false) {
                         if (row.table) {
                             auto items=std::to_string(row.item);
@@ -1601,10 +1641,15 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 return result;
             }
             if (!case_index) return selection_error("mapping RVA outside image");
+            const bool initial=map.storage && !map.storage->initial_condition.empty();
             auto matching_arm=[&](std::uint32_t vptr) {
-                return map.storage && std::binary_search(map.storage->matches.begin(),map.storage->matches.end(),vptr);
+                return !initial && map.storage && std::binary_search(map.storage->matches.begin(),map.storage->matches.end(),vptr);
             };
             auto append_binding=[&](std::string &label,std::uint32_t vptr) {
+                if (initial) {
+                    label+=" "+map.storage->initial_condition;
+                    return;
+                }
                 if (map.writers || map.descriptors) return;
                 const auto name=native::xref::vptr_name(image,vptr);
                 if (!name.empty()) label+=" "+name;
@@ -1620,17 +1665,19 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 }
             };
             if (list_mappings) {
-                answer.scope=map.writers ? "conditional targets by write RVA if retained, " :
+                answer.scope=initial ? "conditional targets by initial slot RVA, " :
+                             map.writers ? "conditional targets by write RVA if retained, " :
                              map.descriptors ? "conditional targets by descriptor RVA if slots unchanged, " :
                              map.storage && !map.storage->matches.empty() ? "conditional paths by vptr RVA, " :
                                              "conditional targets by vptr RVA, ";
                 answer.scope+=std::to_string(entries.size())+(entries.size()==1 ? " mapping" : " mappings");
+                if (initial) answer.scope+=unresolved_target();
                 if (map.local_elf) answer.scope+="; if bound to local ELF definitions";
                 if (map.abi) answer.scope+="; assumes ABI register preservation";
                 if (map.spill) answer.scope+="; if saved stack slot unchanged";
                 for (auto [vptr,dest]:entries.subspan(std::min<std::size_t>(skip,entries.size()))) {
                     if (answer.lines.size()==limit) {answer.limited=true;break;}
-                    auto label=std::string(map.writers ? "write +0x" : map.descriptors ? "descriptor +0x" : "vptr +0x")+native::hex_rva(vptr);
+                    auto label=std::string(initial ? "slot +0x" : map.writers ? "write +0x" : map.descriptors ? "descriptor +0x" : "vptr +0x")+native::hex_rva(vptr);
                     if (map.descriptors) {
                         const auto name=image.data_operand(vptr);
                         if (name.starts_with("&export:")) label+=" "+name.substr(8);
@@ -1643,7 +1690,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             const auto it=std::lower_bound(entries.begin(),entries.end(),*case_index,
                                            [](auto row,auto key){return row.first<key;});
             if (it==entries.end() || it->first!=*case_index)
-                return selection_error(map.writers ? "no matching write at this transfer" :
+                return selection_error(initial ? "no matching initial slot at this transfer" :
+                                       map.writers ? "no matching write at this transfer" :
                                        map.descriptors ? "no matching descriptor at this transfer" :
                                                         "no matching vptr at this transfer");
             // A match selects the inlined arm in this function. Only a
@@ -1659,7 +1707,9 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             child.selected_reader=0;
             auto result=query_image(image,path,child,limit,history,flow,eh,exceptions,index,lookup);
             if (result.error.empty()) {
-                if (map.writers) result.scope+="; if write +0x"+native::hex_rva(*case_index)+" retained";
+                if (initial) {
+                    qualify_target(result,map.storage->initial_condition);
+                } else if (map.writers) result.scope+="; if write +0x"+native::hex_rva(*case_index)+" retained";
                 else result.scope+=std::string(map.descriptors ? "; if descriptor=+0x" : "; if vptr=+0x")+native::hex_rva(*case_index);
                 append_binding(result.scope,*case_index);
                 if (map.descriptors) result.scope+=" and slots unchanged";
@@ -1985,7 +2035,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
             if (!cache) {
                 // Coverage counters are stored alongside the edges. Invalidate
                 // older indexes even when a stronger proof keeps every target.
-                std::string purpose="refs-v78-";
+                std::string purpose="refs-v80-";
                 purpose+=image.is_elf() && image.symbols->has_go_section ? "elf-go-switch" :
                          image.is_elf() ? "elf-switch" :
                          image.coff && image.coff->has_go_section ? "pe-go-switch" :

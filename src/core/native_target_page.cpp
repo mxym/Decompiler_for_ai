@@ -79,6 +79,7 @@ std::optional<NativeAnswer> target_page(const Image &image,FlowSession &flow,Flo
             for (const auto &[key,target]:map.rows) {
                 if (result.limited) break;
                 emit(op.ip,target,[&] {
+                    if (map.storage && !map.storage->initial_condition.empty()) return map.storage->initial_condition;
                     std::string row=map.writers ? "if write +0x" : map.descriptors ? "if descriptor +0x" : "if vptr=+0x";
                     row+=hex_rva(key);
                     if (map.writers) row+=" retained";

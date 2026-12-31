@@ -138,7 +138,15 @@ struct RowSources {
     }
 
     void ordered(const FunctionBody &body,const BodyRow &row) {
-        physical(row,false);
+        const bool control=row.source_rows && !body.ordered_control_sources.empty();
+        if (!control || row.kind!=Kind::Text) physical(row,false);
+        if (control) for (auto link=row.source_rows;link;) {
+            if (link>body.ordered_control_sources.size()) break;
+            const auto [ip,previous]=body.ordered_control_sources[link-1];
+            if (previous>=link) break;
+            if (ip!=UINT32_MAX) append(ip);
+            link=previous;
+        }
         if (row.kind==Kind::Text || body.ordered_inputs.empty()) return;
         if (auto it=body.ordered_inputs.find(row.rva);it!=body.ordered_inputs.end())
             for (Word ip:it->second) append(ip);

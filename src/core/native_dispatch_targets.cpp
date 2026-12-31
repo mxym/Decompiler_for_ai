@@ -1980,6 +1980,59 @@ std::optional<std::uint32_t> relocated_initial(const Image &image,FilePointers &
     return value;
 }
 
+// Require one full-width image-relative pointer fixup at every selected
+// slot. Include fixups starting in the final bytes of the preceding page.
+bool initial_fixups(const Image &image,std::span<const std::uint32_t> words) {
+    if (image.is_elf()) return true; // FilePointers checks loaded ELF values.
+    const auto [first,last]=std::ranges::minmax(words);
+    const auto low=first-std::min(first,7u);
+    unsigned matched=0;
+    const bool valid=relocation_entries(image,low&~4095u,(last+7)&~4095u,[&](auto ip,unsigned type) {
+        for (unsigned i=0;i<words.size();++i) {
+            if (std::uint64_t(ip)+8<=words[i] || std::uint64_t(words[i])+8<=ip) continue;
+            if (ip!=words[i] || type!=10 || (matched&(1u<<i))) return false;
+            matched|=1u<<i;
+        }
+        return true;
+    });
+    return valid && matched==(1u<<words.size())-1;
+}
+
+std::string initial_pointer_target(const Image &image,FilePointers &slots,const TransferPaths &paths,
+                                   const InitialPointerPath &path,DispatchPreview *preview) {
+    if (!path.count || image.dump || image.is_macho()) return {};
+    std::array<std::uint32_t,TransferBudget::pointer_reads+1> words{};
+    std::array<std::pair<std::uint32_t,std::uint32_t>,TransferBudget::pointer_reads+1> mutable_loads{};
+    unsigned used=0;
+    std::int64_t address=path.root;
+    for (unsigned i=0;i<=path.count;++i) {
+        if (address<=0 || address+8>image.pe.image_size) return {};
+        const auto slot=static_cast<std::uint32_t>(address);
+        auto target=slots.mapped(slot);
+        if (!target) {
+            if (image.is_elf() && !elf_relative_pointer(image,slot)) return {};
+            target=slots.initial(slot,false);
+            if (!target) return {};
+            mutable_loads[used++]={slot,*target};
+        }
+        words[i]=slot;
+        address=i<path.count ? std::int64_t(*target)+path.offsets[i] : *target;
+    }
+    const auto target=static_cast<std::uint32_t>(address);
+    if (!used || !dispatch_entry(image,target)) return {};
+    if (!initial_fixups(image,std::span(words).first(path.count+1))) return {};
+    std::string condition="[possible] if loads read initial pointers ";
+    for (unsigned i=0;i<used;++i) {
+        const auto [slot,value]=mutable_loads[i];
+        if (i && !paths.permits_initial_pointer(image,slots,slot,path.load)) return {};
+        if (i) condition+=" and ";
+        condition+="[+0x"+hex_rva(slot)+"]=+0x"+hex_rva(value);
+    }
+    auto note=" ; "+condition+" => +0x"+hex_rva(target);
+    if (preview) preview->mappings.own({{path.root,target}},{},{},0,std::move(condition));
+    return note;
+}
+
 bool wrapper_prologue(ZydisMnemonic m) {
     return m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64 || m==ZYDIS_MNEMONIC_PUSH ||
            m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP;
@@ -2476,6 +2529,15 @@ bool pe_unrelocated_metadata(const Image &image,std::uint32_t first,unsigned siz
     });
 }
 
+bool dispatch_entry(const Image &image,std::uint32_t target) {
+    ZydisDecodedInstruction instruction;
+    if (!intel_decoder().read(image.at(target,true),instruction,nullptr) ||
+        !image.readonly_section(target,instruction.length,true)) return false;
+    if (const auto owner=image.runtime_piece(target))
+        return owner->entry==target && owner->begin==target && instruction.length<=owner->end-target;
+    return target==image.pe.entry_rva || std::ranges::binary_search(image.executable_exports(),target);
+}
+
 bool valid_arm(const Image &image,FunctionRegions::Span function,std::span<const FlowInstruction> ops,std::uint32_t ip) {
     if (ip<function.first || ip>=function.second) return false;
     const auto it=std::lower_bound(ops.begin(),ops.end(),ip,[](const auto &op,auto rva){return op.ip<rva;});
@@ -2535,7 +2597,15 @@ std::string dispatch_evidence(const Image &image,FilePointers &slots,FunctionReg
         if (!stores.empty() || !info.getter) return note+stores;
     }
     if (info.getter) return note+returned_receiver(image,slots,info,false);
-    if (info.instance) return note+callback_writes(image,slots,info,conditional);
+    if (info.instance) {
+        auto writes=callback_writes(image,slots,info,conditional);
+        if (!writes.empty()) return note+writes;
+    }
+    if (info.initial.count) {
+        auto target=initial_pointer_target(image,slots,paths,info.initial,conditional);
+        if (!target.empty()) return note+target;
+    }
+    if (info.instance) return note;
     if (info.global) {
         if (!image.symbols && !image.guard_slots().overlaps(info.global)) {
             const auto name=image.import_slot_name(info.global);

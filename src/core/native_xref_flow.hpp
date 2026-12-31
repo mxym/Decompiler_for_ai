@@ -39,7 +39,8 @@ private:
         std::uint32_t ip;
         std::uint16_t unchanged;
         std::uint8_t length;
-        bool store;
+        bool store:1;
+        bool initial_blocked:1;
     };
     struct Guard {
         std::uint32_t ip,first_page,last_page;
@@ -75,6 +76,20 @@ struct TransferBudget {
     // Total predecessor decodes for alias checks per transfer. An
     // exhausted check leaves the intervening write as a possible alias.
     static constexpr unsigned frame_alias_instructions=6*frame_copy_instructions;
+    // Larger adjustments do not establish an ordinary frame-relative address.
+    static constexpr int fixed_frame_delta=1<<20;
+    // Number of dependent qword reads in the compact pointer expression.
+    // A fifth read exceeds the representation and leaves the transfer open.
+    static constexpr unsigned pointer_reads=4;
+    // Predecessor states, including split paths and retained loop states.
+    static constexpr unsigned pointer_states=2048;
+    // Number of separately audited read-only callees for one transfer.
+    static constexpr unsigned saved_slot_leaf_calls=2;
+};
+struct InitialPointerPath {
+    std::array<std::int64_t,TransferBudget::pointer_reads> offsets{};
+    std::uint32_t root=0,load=0;
+    unsigned count=0;
 };
 // Extra evidence is local to a displayed transfer. Never publish a candidate
 // based on an object type or a mutable initializer as an unconditional edge.
@@ -85,6 +100,8 @@ struct DispatchInput {
     int index=-1;
     bool compared=false,abi_exclusion=false;
     std::uint32_t getter=0,constructor=0,load=0;
+    std::uint32_t getter_call=0,getter_entry=0;
+    bool getter_limited=false;
     bool conditional_base=false;
     std::uint64_t guarded_indices=0,abi_indices=0;
     std::uint32_t site=0,instance=0;
@@ -100,6 +117,7 @@ struct DispatchInput {
     // the same binding hypothesis as the corresponding virtual slot.
     bool local_comparison=false;
     std::int32_t virtual_slot=0; // signed byte displacement from a proven vptr or vbptr
+    InitialPointerPath initial{};
 };
 struct TransferTargets {
     std::vector<std::uint32_t> values;
@@ -159,10 +177,17 @@ struct TransferPaths {
     // A spill can remain as a conditional observation, never an edge.
     bool follow_saved_slot(const Image &,std::uint32_t ip,const ZydisDecodedInstruction &call,
                            unsigned offset,unsigned &work,bool &conditional) const;
+    // Display-only check for earlier overlapping writes. A root can
+    // arrive with any value, so this never proves an initializer stable.
+    bool permits_initial_pointer(const Image &,FilePointers &,std::uint32_t slot,std::uint32_t before) const;
+    // Resolve one complete reaching write at the publication point.
+    // The result can name code or data, including a virtual zero-fill object.
+    std::optional<std::uint32_t> installed_pointer(const Image &,FilePointers &,std::uint32_t slot,
+                                                   std::uint32_t before) const;
     TransferTargets resolve(const Image &image,FilePointers &slots,std::uint32_t site,PointerSource input,
                             std::string *origin=nullptr,std::uint32_t entry=UINT32_MAX,DispatchInput *dispatch=nullptr,
                             const ReturnedPointer *expression=nullptr,bool group_offsets=true,
-                            std::span<FixedTransferSlot> fixed={}) const;
+                            std::span<FixedTransferSlot> fixed={},bool extended_stack=true,bool observe_getter=false) const;
     // The same unique-predecessor scalar proof used for argument selectors.
     std::optional<std::uint64_t> exact_register(const Image &,std::uint32_t site,unsigned reg) const;
     std::uint64_t successor_rows(const Image &image,std::uint32_t entry,std::uint32_t load,
@@ -185,7 +210,7 @@ private:
                                              unsigned *work=nullptr,bool *escaped=nullptr,int anchor=4) const;
     bool same_receiver(const Image &image,std::uint32_t ip,ZydisRegister saved,TransferTargets &out) const;
     bool stores(const Image &image,FilePointers &slots,std::uint32_t slot,std::uint32_t ip,std::uint32_t flags,
-                TransferTargets &out,std::vector<StoreDefinition> &definitions) const;
+                TransferTargets &out,std::vector<StoreDefinition> &definitions,bool *initial_blocked=nullptr) const;
     void compared_target(const Image &image,std::uint32_t site,int reg,TransferTargets &out,DispatchInput *info) const;
     struct TableInputs {
         std::vector<std::pair<std::uint64_t,std::uint64_t>> pairs;
@@ -228,7 +253,7 @@ public:
     bool prepare_readers();
     void branch(std::uint32_t source,std::uint32_t target);
     bool single_entry_switch(const Image &image,InstructionStarts &visited,std::uint32_t first,std::uint32_t end,
-                             std::uint32_t jump);
+                             std::uint32_t jump,std::span<const std::uint8_t> verified={});
     TransferTargets resolve(const Image &image,FilePointers &slots,std::uint32_t ip,PointerSource input,
                             const std::function<unsigned(std::uint32_t)> &previous);
 private:

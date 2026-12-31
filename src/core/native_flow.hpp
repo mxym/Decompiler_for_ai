@@ -83,10 +83,13 @@ struct DispatchMappings {
         // transfer. Its destination is a fragment of the current function.
         std::vector<std::uint32_t> matches;
         std::uint32_t guard;
+        std::string initial_condition;
     };
     std::shared_ptr<const Storage> storage{};
-    void own(Rows &&data,Rows &&stores={},std::vector<std::uint32_t> matches={},std::uint32_t guard=0) {
-        storage=std::make_shared<const Storage>(Storage{std::move(data),std::move(stores),std::move(matches),guard});
+    void own(Rows &&data,Rows &&stores={},std::vector<std::uint32_t> matches={},std::uint32_t guard=0,
+             std::string initial_condition={}) {
+        storage=std::make_shared<const Storage>(Storage{std::move(data),std::move(stores),std::move(matches),guard,
+                                                       std::move(initial_condition)});
         rows=storage->targets;
     }
 };

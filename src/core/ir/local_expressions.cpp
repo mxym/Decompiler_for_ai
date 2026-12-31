@@ -1,6 +1,5 @@
 #include "local_expressions.hpp"
 #include "../display/native_display.hpp"
-#include "move_groups.hpp"
 #include "native_function.hpp"
 #include "native_micro_ir.hpp"
 
@@ -216,6 +215,5 @@ void ordered_expressions(const Image &image,const FunctionCode &code,FunctionBod
         linear_expressions(image,code,body);
         path_expressions(image,code,body);
     }
-    ordered_moves(image,code,body);
 }
 }

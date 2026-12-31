@@ -1,6 +1,7 @@
 #include "value_runs.hpp"
 #include "../native_function_cfg.hpp"
 #include "../display/native_display.hpp"
+#include "../cfg/structured_regions.hpp"
 
 namespace dfa::native::ir {
 namespace {
@@ -53,8 +54,11 @@ void terminal_arms(const Image &im,const FunctionCode &code,FunctionBody &body,
             exit.region!=RegionForm::None || code.transfers.contains(m.rva) ||
             body.ordered_inputs.contains(m.rva)) continue;
         const auto &op=*exit.op;
+        const bool tail=op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct && !op.destination &&
+            op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && op.ins.raw.imm[0].is_relative &&
+            !op.ins.raw.prefix_count;
         if (op.ins.mnemonic!=ZYDIS_MNEMONIC_RET &&
-            !(op.ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.direct && op.no_return)) continue;
+            !(op.ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.direct && op.no_return) && !tail) continue;
         const auto it=owners.find(m.rva);
         if (it==owners.end() || it->second>=i ||
             &code.ops.at(m.rva)!=rows[it->second].op->destination) continue;
@@ -64,7 +68,9 @@ void terminal_arms(const Image &im,const FunctionCode &code,FunctionBody &body,
         const auto &block=cfg.blocks[cfg.owner[cfg.index_at(exit.rva)]];
         const auto &last=cfg.instructions[block.last];
         if (&code.ops.at(last.ip)!=exit.op || code.intersects_dispatch(m.rva,std::uint64_t(last.ip)+last.length) ||
-            !display::operand_preview(im,last.ip,op).empty()) continue;
+            !display::operand_preview(im,last.ip,op).empty() ||
+            (tail && (last.flow!=Flow::Jump || last.target!=*op.direct || cfg.index_at(last.target)!=FunctionCFG::absent)))
+            continue;
         // A call can enter a protected range even if no exception
         // destination is in this block. Leave such calls in place.
         if (cfg.exceptions && op.no_return && !cfg.exceptions->edges.empty()) continue;
@@ -72,6 +78,7 @@ void terminal_arms(const Image &im,const FunctionCode &code,FunctionBody &body,
         const auto end="goto L"+hex_rva(m.rva)+";";
         const auto action=render(exit);
         if (!test.ends_with(end) || action.empty() || action.find('\n')!=action.npos ||
+            (tail && !action.starts_with("jump_to(")) ||
             (op.no_return && action.find("noreturn")==action.npos)) continue;
         test.replace(test.size()-end.size(),end.size(),action);
         gate.text=std::move(test);
@@ -95,6 +102,7 @@ static void guard_calls(const Image &im,const FunctionCode &code,FunctionBody &b
             gate.kind==Kind::ShortAssembly || gate.op->inline_guard ||
             !(gate.region==RegionForm::If || (gate.region==RegionForm::None && gate.op->guard)) ||
             end.kind!=Kind::Text || end.text!="}" || end.indented!=gate.indented ||
+            (end.source_rows && !body.ordered_control_sources.empty()) ||
             call.indented!=gate.indented+1 || call.saved_input || call.late_preview || call.preview_input ||
             !call.op || call.op->ins.mnemonic!=ZYDIS_MNEMONIC_CALL || call.op->incoming ||
             call.op->indirect_entry || call.op->non_branch_entry || call.projected_calls ||
@@ -126,16 +134,19 @@ void ordered_regions(const Image &im,const FunctionCode &code,FunctionBody &body
         code.fragment || code.windowed || code.resume_rva || code.ops.size()>RunBudget::instructions) return;
     const auto &input=body.ordered_rows.empty() ? body.rows : body.ordered_rows;
     if (std::ranges::none_of(input,[](const BodyRow &r) {return marker(r) || r.conditional();})) return;
+    const bool scheduled=schedule_detail::order_structured_regions(im,code,body,render);
     if (body.ordered_rows.empty()) body.ordered_rows=body.rows;
     auto &rows=body.ordered_rows;
     std::vector<bool> removed(rows.size());
-    terminal_arms(im,code,body,rows,removed,render);
+    if (!scheduled) terminal_arms(im,code,body,rows,removed,render);
+    guarded_values(im,code,body,removed);
     guard_calls(im,code,body,rows,removed,render);
     // This is layout only. A label and its action share one RVA and
     // one page slot. Never attach it across a boundary or a case table.
     for (std::size_t i=0;i+1<rows.size();++i) {
         auto &label=rows[i],&next=rows[i+1];
-        if (!removed[i] && !removed[i+1] && marker(label) && label.count && label.rva==next.rva && label.indented==next.indented &&
+        if (!removed[i] && !removed[i+1] && marker(label) && !label.source_rows && label.count &&
+            label.rva==next.rva && label.indented==next.indented &&
             next.kind!=Kind::Text && next.kind!=Kind::SwitchPage && next.count) {
             removed[i]=true;
             next.ordered_label=true;

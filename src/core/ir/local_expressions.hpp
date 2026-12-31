@@ -15,6 +15,9 @@ inline constexpr unsigned replacement_window=16;
 // A path proof visits a small multiple of the adjacent-copy horizon.
 // A join is checked on every edge. On exhaustion retain the original rows.
 struct CopyBudget {
+    // Two ways in each of 16 caller-local sets. Positive and negative
+    // entries both replay the decoded leaf's full work on every hit.
+    static constexpr unsigned leaf_cache_bits=4;
     static constexpr unsigned path_steps=4*replacement_window; // instructions per candidate
     static constexpr unsigned per_instruction=12; // graph visits including SSA reads
     static constexpr unsigned max_steps=65536; // one normal 4K body plus join overhead

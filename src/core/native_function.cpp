@@ -313,9 +313,15 @@ bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
         const auto window=span==regions.initial ? bytes.subspan(item.ip-start) : image.at(item.ip,true);
         auto &op=code.ops.try_emplace(code.ops.end(),item.ip)->second;
         if (!decode_listed(image,item,window,op,decoder)) return abandon();
-        if (op.direct)
-            targets|=(*op.direct>=start && *op.direct<end) ||
-                     (op.ins.meta.category!=ZYDIS_CATEGORY_CALL && regions.locate(*op.direct).second);
+        if (op.direct) {
+            // A listing can branch only to cold pieces encountered later
+            // in address order. Use the same ownership check as discovery.
+            if (*op.direct>=start && *op.direct<end) targets=true;
+            else if (op.ins.meta.category!=ZYDIS_CATEGORY_CALL && regions.locate(*op.direct,true).second) {
+                if (!std::ranges::binary_search(source.ops,*op.direct,{},&FlowInstruction::ip)) return abandon();
+                targets=true;
+            }
+        }
     }
     if (!entry) return abandon();
     code.bound=end;
@@ -3298,8 +3304,11 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                 !mid.conditional() && mid.region==RegionForm::None && !mid.compact_label) {
                 if (!compound && closes(end) && !ordered_call_setup(mid) && (!image.project ||
                     (image.project->label(mid.rva).empty() && image.project->label(end.rva).empty()))) {
-                    label.inline_action=static_cast<std::uint32_t>(action+1);
-                    rows.keep(id);
+                    // The full view still needs the original guard and its action as distinct rows.
+                    auto row=label;
+                    row.inline_action=static_cast<std::uint32_t>(action+1);
+                    row.text.clear();
+                    rows.emit(std::move(row));
                     return 3;
                 } else if (choices && code.bound && !code.inferred && !code.windowed && !label.compact_exit() &&
                            mid.op && !mid.op->non_branch_entry && !code.transfers.contains(mid.rva)) {
@@ -3313,7 +3322,6 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                         if (text.size()+label.text.size()>140) text.clear();
                     }
                     if (!text.empty()) {
-                        const auto next=body.rows.size()+body.alternatives.size();
                         if (compound) {
                             auto row=label;
                             row.region=RegionForm::None;
@@ -3330,12 +3338,14 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                                 body.project_call(row,mid.rva);
                             rows.emit(std::move(row));
                         } else {
-                            label.inline_action=static_cast<std::uint32_t>(next+1);
-                            rows.keep(id);
-                            body.alternatives.push_back({.rva=mid.rva,.kind=BodyRowKind::Text,
-                                .saved_input=mid.saved_input,.op=nullptr,.text=std::move(text)});
-                            body.include_source(body.alternatives.back(),action);
-                            if (!single) body.include_source(body.alternatives.back(),rows.id_at(i+2));
+                            auto row=label;
+                            BodyRow inline_row{.rva=mid.rva,.kind=BodyRowKind::Text,
+                                .saved_input=mid.saved_input,.op=nullptr,.text=std::move(text)};
+                            body.include_source(inline_row,action);
+                            if (!single) body.include_source(inline_row,rows.id_at(i+2));
+                            row.inline_action=static_cast<std::uint32_t>(rows.add(std::move(inline_row))+1);
+                            row.text.clear();
+                            rows.emit(std::move(row));
                         }
                         return single ? 3 : 4;
                     }
@@ -3857,7 +3867,9 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
         // retains the branch PC, with independent rows still before it.
         const auto source=row.count==2 ? it++ : std::prev(it,row.count-1);
         const auto &writer=source->second;
-        if (row.keep_effect) result+=format_statement(image,source->first,writer,true,false,true)+";"+flags_test(j);
+        if (!compact && row.keep_effect && input.reg!=ZYDIS_REGISTER_NONE)
+            result+=input.text+";"+flags_test(j);
+        else if (row.keep_effect) result+=format_statement(image,source->first,writer,true,false,true)+";"+flags_test(j);
         else if (result_sets_zero_sign(writer.ins,writer.ops))
             result+=result_predicate(writer,j,true);
         else if (branch_comparison(writer,j)) result+=predicate(image,source,j,true);
@@ -3921,7 +3933,8 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
                      "{" : transfer(op, compact));
 }
 
-std::string render_select(const Image &image,const FunctionCode &code,const BodyRow &row,bool compact) {
+std::string render_select(const Image &image,const FunctionCode &code,const BodyRow &row,bool compact,
+                          const FunctionBody::OrderedOperand *prior) {
     const auto &select=*row.op;
     const auto first=code.ops.find(row.rva);
     const auto anchor=std::next(first,row.count-1);
@@ -3946,7 +3959,8 @@ std::string render_select(const Image &image,const FunctionCode &code,const Body
     }
     const auto src=reg(select.ops[1].reg.value);
     const auto seed=row.count==3 ? std::next(first) : first;
-    const auto other=row.count==1 ? dst : value(image,seed->first,seed->second,seed->second.ops[1]);
+    const auto other=prior ? prior->text : row.count==1 ? dst :
+        value(image,seed->first,seed->second,seed->second.ops[1]);
     if (writer.ins.mnemonic==ZYDIS_MNEMONIC_CMP && writer.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
         writer.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
         auto bound=register_extremum(branch,writer.ops[0].size,reg(writer.ops[0].reg.value),
@@ -4300,7 +4314,12 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
         } else if (row.kind == BodyRowKind::Condition || row.kind==BodyRowKind::LoadedCondition ||
                    row.kind==BodyRowKind::FlagCondition ||
                    (compact && row.kind==BodyRowKind::ShortAssembly && row.compact_exit())) {
-            row.text = render_condition(image, code, row, compact);
+            ConditionInput input;
+            if (!compact) {
+                const auto found=body.ordered_operands.find(row.rva);
+                if (found!=body.ordered_operands.end()) input={found->second.reg,found->second.text};
+            }
+            row.text = render_condition(image,code,row,compact,std::move(input));
             if (compact && row.has_action()) {
                 auto &action=body.compact_at(row.inline_action-1);
                 if (focus && (action.kind==BodyRowKind::CallSetup || action.kind==BodyRowKind::ForwardCall)) {
@@ -4319,7 +4338,9 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
         } else if (compact && row.bare_exit) {
             row.text="ret";
         } else if (row.kind==BodyRowKind::Select) {
-            row.text=render_select(image,code,row,compact);
+            const auto prior=body.ordered_operands.find(row.rva);
+            row.text=render_select(image,code,row,compact,
+                compact || prior==body.ordered_operands.end() ? nullptr : &prior->second);
         } else if (row.kind == BodyRowKind::Stack) {
             row.text = stack_text(code, row, compact || !image.legacy_text);
             if (!compact && !image.legacy_text) {

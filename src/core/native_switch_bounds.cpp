@@ -1,4 +1,7 @@
 #include "native_switch.hpp"
+#include "native_micro_ir.hpp"
+#include "native_abi.hpp"
+#include "cfg/transfer_coverage.hpp"
 #include "native_conditions.hpp"
 #include "native_call_inputs.hpp"
 #include "native_decode.hpp"
@@ -1980,6 +1983,7 @@ struct Query {
     SwitchFacts::Memo::Budget *budget=nullptr;
     std::span<const std::uint32_t> exit_sites{};
     const SwitchInput *input=nullptr;
+    std::vector<std::uint8_t> *verified=nullptr;
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -2007,7 +2011,7 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query) {
     const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs,
-                missing,indices,field_limit,capture,budget,exit_sites,input]=query;
+                missing,indices,field_limit,capture,budget,exit_sites,input,verified]=query;
     if (input && !input->work) return {};
     const bool bounded=input && input->gpr<16 && (goal==Goal::Bound || goal==Goal::Closure);
     auto *snapshot=capture && facts && targets.empty() ? &facts->summary : nullptr;
@@ -2068,7 +2072,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         // A table arm may run in a nonadjacent LSDA/FDE or a Win64 chained
         // record. FunctionRegions requires a proven link to this owner. Never
         // extend the contiguous byte view across intervening functions.
-        if (partitioned || dest<0 || dest>=image.pe.image_size) return false;
+        if (verified || partitioned || dest<0 || dest>=image.pe.image_size) return false;
         const auto old=regions.pieces.size();
         const auto span=regions.locate(static_cast<std::uint32_t>(dest),true);
         if (!span.second) return false;
@@ -2204,12 +2208,16 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     bool refused=false;
     NoReturnCalls exits(image);
     WalkSlots<std::uint32_t,bool,5> arms;
-    std::vector<std::uint32_t> joins;
-    auto require_join=[&](std::uint32_t join) {
+    struct Continuation { std::uint32_t ip; std::int32_t sp; };
+    std::vector<Continuation> joins;
+    auto require_join=[&](std::uint32_t join,std::int32_t sp=State::unknown) {
         if (!closing || join<start || join>=end) { partial=true; return; }
-        if (std::find(joins.begin(),joins.end(),join)!=joins.end()) return;
+        if (const auto prior=std::ranges::find(joins,join,&Continuation::ip);prior!=joins.end()) {
+            if (verified && prior->sp!=sp) partial=true;
+            return;
+        }
         if (rejoined || joins.size()>=64) { partial=true; return; }
-        joins.push_back(join);
+        joins.push_back({join,sp});
     };
     auto local_fuel=SwitchFacts::Memo::Budget::limit(end-start);
     auto &fuel=budget ? budget->left : local_fuel;
@@ -2226,7 +2234,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         // external arm is checked. Do not reuse that fuel trace.
         if (snapshot && snapshot->unknown.size()<2) snapshot->external_prefix=true;
         if (probing || partial) return;
-        if (leaf) { partial=true; return; }
+        if (verified || leaf) { partial=true; return; }
         auto &closed=tails[restored];
         if (std::find(closed.begin(),closed.end(),target)!=closed.end()) return;
         std::optional<std::uint32_t> join;
@@ -2241,11 +2249,13 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             // previously reachable boundary outside any table proof. Forget
             // all registers and stay on the same set of instruction starts.
             rejoined=true;
-            for (const auto join:joins) {
-                if (positions[join-start]<0) return {};
+            for (const auto &[join,sp]:joins) {
+                if (positions[join-start]<0 || (verified && points[positions[join-start]].state.sp!=sp)) return {};
                 for (auto it=known->lower_bound(join);it!=known->end() && it->first-join<=switch_entry_window;++it)
                     if (join>it->second.proof_start) return {};
-                enqueue(join,{});
+                State restart;
+                if (verified) restart.sp=sp;
+                enqueue(join,restart);
             }
             if (cursor==work.size() && ready==UINT32_MAX) break;
         }
@@ -2403,7 +2413,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         // replace it. Only the straight-line dispatch may use them.
         if (!closing && ip==load && ordered && !targets.empty())
             s.selector=static_cast<std::uint16_t>(s.aliases(index));
-        else if (closing && (ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD ||
+        else if (closing && !verified && (ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD ||
                  (ins.mnemonic==ZYDIS_MNEMONIC_JMP && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY))) {
             const auto table=known->lower_bound(ip);
             if (table!=known->end() && table->second.loop && table->second.loop->load==ip &&
@@ -2418,6 +2428,41 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
              ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible)) return {};
         if (frame.body) s.restoring=frame.advance(s.restoring,ip,ins,ops);
         if (local_pairs && !s.restoring && cat!=ZYDIS_CATEGORY_RET) return {};
+        // Recheck a possible in-body continuation without any incoming
+        // fact. A new boundary or a return into the selector proof fails
+        // require_join. The owner was also checked for exception handlers.
+        if (verified) {
+            if (s.sp==State::unknown || s.sp>0 || s.sp%8) return {};
+            if (ins.mnemonic==ZYDIS_MNEMONIC_UD2 || ins.mnemonic==ZYDIS_MNEMONIC_INT3) {
+                if (after<stop) require_join(after,s.sp);
+                continue;
+            }
+            if (micro::opaque(ins) || (cat==ZYDIS_CATEGORY_RET && (s.sp || ins.operand_count_visible))) return {};
+            // These writes have a dynamic footprint or an address carried
+            // in a register operand. A displayed memory width is insufficient.
+            if (cat==ZYDIS_CATEGORY_XSAVE || cat==ZYDIS_CATEGORY_XSAVEOPT || cat==ZYDIS_CATEGORY_MOVDIR ||
+                cat==ZYDIS_CATEGORY_AMX_TILE || cat==ZYDIS_CATEGORY_SCATTER) return {};
+            // A PUSH/RET, a stack pivot or a return-address store can
+            // constitute another indirect branch past the entry guard.
+            for (unsigned j=0;j<ins.operand_count;++j) {
+                const auto &arg=ops[j];
+                if (arg.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(arg.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                // Only the implicit normal push is known to be below
+                // the current stack. A store through a copied frame
+                // pointer, or an implicit string store, may rewrite RET.
+                if (j>=ins.operand_count_visible &&
+                    (cat==ZYDIS_CATEGORY_CALL || ins.mnemonic==ZYDIS_MNEMONIC_PUSH)) continue;
+                if (bit_string_index(ins,ops) || ins.address_width!=64 || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) ||
+                    arg.mem.index!=ZYDIS_REGISTER_NONE || !arg.size) return {};
+                if (arg.mem.base==ZYDIS_REGISTER_RIP) {
+                    const auto at_image=std::int64_t(after)+arg.mem.disp.value;
+                    if (at_image<0 || at_image+(arg.size+7)/8>image.pe.image_size) return {};
+                    continue;
+                }
+                const auto at_slot=s.coordinate(arg.mem.base,arg.mem.disp.value);
+                if (at_slot==State::unknown || (at_slot<8 && at_slot>-(int(arg.size)+7)/8)) return {};
+            }
+        }
         // The Windows user-mode fast-fail path has no continuation.
         // Keep the separate resume check for INT3 and reject other INTs.
         if (fastfail || cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
@@ -2537,6 +2582,21 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                                   points[positions[at]].state,s);
             }
         }
+        if (verified && cat==ZYDIS_CATEGORY_CALL) {
+            // Keep only the physical depth of a normal return. No
+            // selector, frame contents, saved register or flags survive.
+            if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64 || after>=stop ||
+                !(image.sysv_abi() ? sysv64_abi : win64_abi).call_frame(s.sp)) return {};
+            if (ins.raw.imm[0].is_relative) {
+                const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
+                if (!ins.raw.imm[0].value.s || dest<0 || dest>=image.pe.image_size ||
+                    consumes_return(image,{ip,static_cast<std::uint32_t>(dest),ins.length,Flow::Call})) return {};
+            }
+            State restart;
+            restart.sp=s.sp;
+            enqueue(after,restart);
+            continue;
+        }
         if (cat==ZYDIS_CATEGORY_CALL) {
             std::optional<std::uint32_t> target;
             if (ins.raw.imm[0].is_relative) {
@@ -2618,7 +2678,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         if (local_pairs && !calls.local->checked) return {};
         if (partial) return {};
         for (const auto &[ip,table]:*known) {
-            if (!table.possible()) continue;
+            if (!verified && !table.possible()) continue;
             const auto pos=offset(ip);
             if (pos>=positions.size() || positions[pos]<0) return {};
             if (table.checked_local_domain()) continue;
@@ -2640,7 +2700,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             if (table.masked_extent && regs[loop.index].maximum>=table.masked_extent) {
                 return {};
             }
-            if ((loop.header==loop.load || loop.copied) && regs[loop.index].maximum>=table.targets.size()) {
+            if ((verified || loop.header==loop.load || loop.copied) && regs[loop.index].maximum>=table.targets.size()) {
                 return {};
             }
             if (loop.copied && table.remap_load) {
@@ -2655,6 +2715,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                     !(points[positions[at]].state.aliases(loop.index)&(1u<<number(args[0])))) return {};
             }
         }
+        if (verified) *verified=std::move(boundaries);
         return SwitchBound{};
     }
     // Do not use the state at first discovery. A later predecessor
@@ -2828,6 +2889,16 @@ bool nested_loop(const Image &image,Tables &tables,std::uint32_t start,std::uint
     return false;
 }
 } // namespace
+
+bool verified_switch_body(const Image &image,std::uint32_t start,std::uint32_t end,const Tables &tables,
+                          std::vector<std::uint8_t> &verified,unsigned &work) {
+    if (tables.empty()) return false;
+    const SwitchInput audit{UINT32_MAX,0,work};
+    Query query{Goal::Closure,start,tables.rbegin()->first,0,0,{}};
+    query.verified=&verified;
+    query.input=&audit;
+    return walk_once(image,start,end,&tables,query).has_value();
+}
 
 unsigned FrameIndices::maximum(const Image &image,std::uint32_t first,std::uint32_t end,
         std::uint32_t ip,unsigned reg,const Tables &known) {

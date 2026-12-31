@@ -45,7 +45,7 @@ using conditions::known_flags;
 // Each inlined call owns its stack interval. Local push/spill data can
 // flow back through a return. No read may reinterpret a return address.
 struct Frame { U32 begin,end,resume; I64 top; };
-struct SlotWatch { unsigned &work; I64 at; bool hit=false; };
+struct SlotWatch { unsigned &work; std::optional<I64> at; bool hit=false; };
 struct ContinuedCall { U32 site; unsigned kept; };
 struct Path {
     U32 pc=0;
@@ -87,7 +87,7 @@ struct Path {
         if (fn && fn->first!=dest) return false;
         const auto bytes=image.at(dest,true);
         if (bytes.empty()) return false;
-        const auto size=std::min<std::size_t>(bytes.size(),512);
+        const auto size=std::min<std::size_t>(bytes.size(),PointerReturns::body_bytes);
         const auto length=fn ? std::min<std::size_t>(fn->second-dest,size) : image.inferred_length(dest,size);
         if (!length || length>UINT32_MAX-dest || !image.contiguous_code(dest,length)) return false;
         for (unsigned i=0;i<level;++i) if (frames[i].begin==dest) return false;
@@ -105,7 +105,7 @@ struct Path {
     }
     bool write(I64 at,unsigned width,Value v) {
         if (at<regs[4].offset[0] || !width) return false;
-        if (watch && at<watch->at+8 && watch->at<at+width) {
+        if (watch && watch->at && at<*watch->at+8 && *watch->at<at+width) {
             watch->hit=true;
             return false;
         }
@@ -115,7 +115,7 @@ struct Path {
             // frame. No write may straddle any saved return address.
             for (unsigned i=0;i<level;++i)
                 if (at<frames[i].top+8 && frames[i].top<at+width) {
-                    if (watch) watch->hit=true;
+                    if (watch && watch->at) watch->hit=true;
                     return false;
                 }
             if (at>=8) {
@@ -135,10 +135,10 @@ struct Path {
     bool skip_unknown(const Image &image,MicroOp op,I64 sp) {
         const auto &ins=*op.ins;
         const auto cat=ins.meta.category;
-        auto killed=op.gprs().written;
+        auto killed=op.gprs().written&0xffffu;
         if (cat==ZYDIS_CATEGORY_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64) {
             if (!set_sp(sp)) return false;
-            killed=win64_abi.volatile_gpr;
+            killed=(image.sysv_abi() ? sysv64_abi : win64_abi).volatile_gpr;
             locals.clear();
         } else {
             if (instruction_flow(ins,image.pe.subsystem)!=Flow::Next || (killed&(1u<<4)) ||
@@ -250,6 +250,15 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
         if (v.base==Base::Input || v.base==Base::Argument)
             if (const auto address=scalar(v,64,input)) return number(*address);
         return v;
+    };
+    auto record_write=[&](Value address,Value value,unsigned width) {
+        if (store->observed_write && store->receiver<0) {
+            const auto known=absolute(address);
+            const auto watched=image.pe.image_base+store->slot;
+            if (known.base==Base::Literal && !known.depth &&
+                (known.literal-watched<8 || watched-known.literal<width)) *store->observed_write=true;
+        }
+        p.writes.push_back({address,value,width});
     };
     // No match leaves the entry memory intact. An unknown value means a
     // possible alias or partial write, and must invalidate the old value.
@@ -393,6 +402,23 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
         p.pc+=ins.length;
         const auto m=ins.mnemonic;
         const auto cat=ins.meta.category;
+        if (watch && store && store->observed_field && ins.address_width==64) {
+            for (const auto &dst:std::span(ops,ins.operand_count)) {
+                if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+                    !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) || dst.mem.index!=ZYDIS_REGISTER_NONE ||
+                    dst.mem.segment==ZYDIS_REGISTER_FS || dst.mem.segment==ZYDIS_REGISTER_GS) continue;
+                const auto base=index(dst.mem.base);
+                if (base>=p.regs.size()) continue;
+                const auto address=plus(p.regs[base],dst.mem.disp.value);
+                if (address.base!=Base::Input || address.depth) continue;
+                const auto alias=(*store->observed_field)[address.reg];
+                if (alias==INT64_MIN) continue;
+                const auto offset=U64(alias)+U64(address.offset[0]);
+                if (offset>=8 && U64(0)-offset>=(dst.size+7u)/8) continue;
+                watch->hit=true;
+                return Step::Reject;
+            }
+        }
         if (ins.cpu_flags && (ins.cpu_flags->modified|ins.cpu_flags->set_0|ins.cpu_flags->set_1|ins.cpu_flags->undefined))
             p.comparison=UINT32_MAX;
         if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) return Step::Advance;
@@ -517,7 +543,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                         if (!p.write(addr.offset[0]+8*n,8,pair[n])) return Step::Reject;
                     } else {
                         if (!store || p.writes.size()>=16) return Step::Reject;
-                        p.writes.push_back({plus(addr,8*n),pair[n],8});
+                        record_write(plus(addr,8*n),pair[n],8);
                     }
                 }
             } else if (a.type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(a.reg.value)==ZYDIS_REGCLASS_XMM)
@@ -547,7 +573,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 if (const auto slot=static_address(image,at,ins,a)) address=number(image.pe.image_base+*slot);
                 else if (base<16) address=plus(p.regs[base],a.mem.disp.value);
                 if (address.base==Base::Unknown || address.depth) return Step::Reject;
-                p.writes.push_back({address,value,unsigned(a.size/8)});
+                record_write(address,value,a.size/8u);
             }
             return Step::Advance;
         }
@@ -689,6 +715,21 @@ bool callback_after(const Image &image,FilePointers &slots,U32 ip,const Instruct
 }
 
 static std::optional<U64> unknown_input(const Value &,unsigned) {return {};}
+
+bool observed_member_write(const Image &image,FilePointers &slots,U32 ip,
+                           const std::array<I64,16> &aliases,unsigned &work) {
+    Instruction call;
+    U32 start;
+    if (!work || !intel_decoder().read(image.at(ip,true),call,nullptr) ||
+        call.mnemonic!=ZYDIS_MNEMONIC_CALL || call.operand_width!=64 ||
+        !near_target(image,ip+call.length,call,start)) return false;
+    const StoreQuery field{.observed_field=&aliases};
+    SlotWatch watch{work,std::nullopt};
+    PointerReturns writes;
+    TransferTargets trace;
+    pointer_paths(image,slots,start,trace,writes,unknown_input,false,&field,&watch);
+    return watch.hit;
+}
 
 bool TransferPaths::follow_saved_slot(const Image &image,U32 ip,const Instruction &call,
                                       unsigned offset,unsigned &work,bool &conditional) const {

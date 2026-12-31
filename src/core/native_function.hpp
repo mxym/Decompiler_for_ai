@@ -538,7 +538,8 @@ struct BodyRow {
     std::uint8_t indented = 0;
     RegionForm region = RegionForm::None;
     std::uint8_t result_bits = 0;
-    // One-based chain of original row IDs for merged expressions.
+    // One-based chain of compact source-row IDs or physical transfer PCs
+    // owned by an emitted full control-flow row.
     std::uint32_t source_rows = 0;
     union {
         // Conditional rows and compact JMP exits. A one-based row id,
@@ -608,6 +609,10 @@ struct FunctionBody {
     // Sparse non-contiguous producers, keyed by the surviving instruction.
     // These are physical RVAs, independent of mutable compact row indices.
     std::map<std::uint32_t,std::vector<std::uint32_t>> ordered_inputs;
+    // A comparison input or the false arm of a register select. The
+    // condition itself is rendered after the region direction is chosen.
+    struct OrderedOperand { ZydisRegister reg; std::string text; };
+    std::map<std::uint32_t,OrderedOperand> ordered_operands;
     bool ordered_checked=false;
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
@@ -617,6 +622,7 @@ struct FunctionBody {
     // plans have at most 4096 input instructions.
     struct SourceLink { std::uint32_t input,previous; };
     std::vector<SourceLink> source_links;
+    std::vector<SourceLink> ordered_control_sources;
     bool track_sources=false,sources_incomplete=false;
     void include_source(BodyRow &row,std::size_t id) {
         if (!track_sources) return;
