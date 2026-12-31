@@ -2,6 +2,8 @@
 
 伪代码里的 `$` 表示十六进制位移，例如 `[rsp+$20]` 表示栈指针加 32 字节。地址、RVA、位掩码和魔数沿用 `0x`。原始 `--asm` 和命令行地址输入不变。
 
+v0.7.0 中，`--explain` 的 `v0` 等短名表示有指令依据的局部值。切片默认用表达式和逐行的分支简记，`--detail=full` 可展开。批量读取可用 `dfa FILE --session=refs`，每页用 [expand_session.py](tools/expand_session.py) 还原普通 JSON v2。参见[命令行约定](docs/CLI.md)。
+
 首次查看函数可用 `dfa FILE --explain=context:entry --budget=tokens:240 --json`，同时取得摘要、局部字段证据、调用和数据引用。预算按行估计，实际 Token 可能更多。用返回的 `next` 续读。v0.5.0 的搜索使用 CPU，旧脚本请移除加速器选项。详见[一次了解函数](docs/CLI.md#一次了解函数)。
 
 在 Windows x64 PE 或 Linux x86-64 ELF 上，用 `--explain=slice:back:entry,return` 追踪整数返回值的来源，用 `--explain=slice:forward:entry,arg1` 看首个整数参数的影响。用 `--explain=layout:entry` 按对象来源核对跨函数字段访问。加 `--source-map=full --json` 可逐行追到机器指令，覆盖缺口见 `coverage.unresolved`。参见[切片](docs/CLI.md#按需追踪一个值)和[字段证据](docs/CLI.md#跨函数字段证据)。`--header --detail=full` 展开局部熵、API-set 和可用的 Go 类型信息。

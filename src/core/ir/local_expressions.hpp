@@ -27,6 +27,7 @@ struct LinearLimits {
     static constexpr unsigned operations=replacement_window;
     static constexpr unsigned work=4096*operations;
 };
+bool replaced_before_read(const Image &,const FunctionCode &,std::uint32_t,unsigned);
 void linear_result(const Image &,const FunctionCode &,std::uint32_t,unsigned,std::string &);
 void linear_expressions(const Image &,const FunctionCode &,FunctionBody &);
 void path_expressions(const Image &,const FunctionCode &,FunctionBody &);

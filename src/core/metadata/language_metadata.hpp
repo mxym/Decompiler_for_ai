@@ -27,6 +27,15 @@ struct Budget {
     // Same instruction bound as a callback page's whole-function index.
     // Larger bodies still have detailed call pages and singular queries.
     static constexpr unsigned runtime_instructions=16384;
+    // Static Win64 RTTI helper instructions inspected per candidate. The
+    // bounded ABI idiom gives up on an unrecognized arm or exhausted work.
+    static constexpr unsigned static_rtti_instructions=128;
+    // Each hierarchy search must fit in an independently decoded leaf.
+    // The virtual-inheritance variant observed in the corpus uses 171.
+    static constexpr unsigned static_rtti_search_instructions=192;
+    // Per hierarchy leaf, up to four decodes per row examine a base
+    // descriptor comparison. A truncated comparison proves nothing.
+    static constexpr unsigned static_rtti_search_evidence=4*static_rtti_search_instructions;
     // Instruction rows after a visible address-producing LEA in which to
     // schedule a callback proof for a body. The proof still checks the CFG.
     static constexpr unsigned trait_seed_window=16;
@@ -48,6 +57,7 @@ struct RuntimeCall {
     enum Kind : std::uint8_t { None, MsvcCast, MsvcTypeId, MsvcThrow, GnuCast, GnuThrow };
     Kind kind=None;
     bool local_throw=false;
+    bool static_rtti=false;
     explicit operator bool() const {return kind!=None;}
 };
 RuntimeCall runtime_call(const Image &,std::uint32_t site,bool terminal=false);

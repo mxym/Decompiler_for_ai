@@ -1,5 +1,6 @@
 #include "local_expressions.hpp"
 #include "native_leaf_slots.hpp"
+#include "../display/native_display.hpp"
 #include "native_memory_ssa.hpp"
 #include <algorithm>
 #include <set>
@@ -199,11 +200,123 @@ struct Projection {
         }
     }
 
+    unsigned next_name=0;
+
+    // The snapshot is useful only if it has multiple consumers. Every
+    // path must kill the whole temporary, and every consumer must see
+    // exactly this definition. Never infer equality from register names.
+    void shared_values() {
+        for (Index p=0;p<visible.size() && work;++p) {
+            const auto i=visible[p];
+            if (i==missing || !may_erase(i)) continue;
+            const auto &seed=*input[i].op;
+            if (seed.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !scalar(seed.ops[0]) ||
+                !scalar(seed.ops[1]) || seed.ops[0].reg.value==seed.ops[1].reg.value ||
+                !safe(cfg.instructions[p],decode(p))) continue;
+            const auto tmp=seed.ops[0].reg.value,src=seed.ops[1].reg.value;
+            const auto id=static_cast<unsigned>(gpr_number(tmp));
+            std::set<Index> uses;
+            bool stable=true;
+            if (!after(p,[&](Index q) {
+                const auto inst=decode(q);
+                if (!safe(cfg.instructions[q],inst)) return Result::Reject;
+                const auto acc=inst.gpr(id);
+                if (acc.read) {
+                    const auto j=visible[q];
+                    if (j==missing || locked[j] || input[j].result_bits) return Result::Reject;
+                    const auto &op=*input[j].op;
+                    if (!operation(op.ins.mnemonic) || !scalar(op.ops[0]) || !scalar(op.ops[1]) ||
+                        op.ops[1].reg.value!=tmp || acc.written || op.ops[0].reg.value==src ||
+                        (op.live_flags_after&inst.flags().written)) return Result::Reject;
+                    uses.insert(q);
+                }
+                if (acc.written) return acc.replaced==UINT64_MAX ? Result::Done : Result::Reject;
+                if (inst.gpr(gpr_number(src)).written) stable=false;
+                return Result::Continue;
+            }) || uses.size()<2 || !std::ranges::all_of(uses,[&](Index q) {
+                if (!work) return false;
+                const BraunSSA ssa(cfg,entry,q,work,image,{SSARegister::Bank::Gpr,id,UINT64_MAX},{},&code);
+                if (ssa.bounded() || !ssa.size()) return false;
+                const auto defs=ssa.sources();
+                return !defs.unresolved && !defs.from_entry && defs.writers.size()==1 && defs.writers[0]==p;
+            })) continue;
+            const auto name=stable ? std::string(ZydisRegisterGetString(src)) : "v"+std::to_string(next_name++);
+            if (!stable) {
+                locked[i]=true;
+                replacements.emplace(i,name+"="+ZydisRegisterGetString(tmp)+"="+ZydisRegisterGetString(src)+";");
+            }
+            for (auto q:uses) {
+                const auto j=visible[q];
+                const auto &op=*input[j].op;
+                const auto text=std::string(ZydisRegisterGetString(op.ops[0].reg.value))+
+                                operation(op.ins.mnemonic)+"="+name+";";
+                if (stable) absorb(i,j,text);
+                else {
+                    replacements.emplace(j,text);
+                    body.ordered_inputs[input[j].rva].push_back(input[i].rva);
+                    locked[j]=true;
+                }
+            }
+        }
+    }
+
     struct Slot {
         MemoryDef write;
         MemoryUse read{};
         bool exact=false;
     };
+
+    // Only the balanced leaf-frame scanner below may supply slots.
+    // Keep the physical store. A short name denotes its value, never a
+    // guessed type for the address. Partial aliases and phis veto naming.
+    void snapshots(std::span<const Slot> slots,Index first,Index last) {
+        for (Index p=first;p<last && work;++p) {
+            const auto i=visible[p];
+            const auto &store=slots[p].write;
+            if (i==missing || locked[i] || (store.bytes!=4 && store.bytes!=8)) continue;
+            const auto &mem=input[i].op->ops[0],&src=input[i].op->ops[1];
+            if (mem.mem.base!=ZYDIS_REGISTER_RSP || mem.mem.index!=ZYDIS_REGISTER_NONE ||
+                !scalar(src) || src.size!=store.bytes*8) continue;
+            std::vector<Index> uses;
+            bool safe_reads=true;
+            for (Index q=first;q<last;++q) {
+                if (!work) return;
+                --work;
+                if (q==p || !slots[q].exact) continue;
+                const auto &r=slots[q].read;
+                const auto &w=slots[q].write;
+                if (!r.bits) {
+                    const MemoryUse overlap{w.address,static_cast<unsigned>(w.bytes*8)};
+                    if (store.alias(overlap)!=AliasClass::NoAlias) { safe_reads=false; break; }
+                    continue;
+                }
+                if (store.alias(r)==AliasClass::NoAlias) continue;
+                if (store.address!=r.address || store.bytes*8!=r.bits || visible[q]==missing ||
+                    locked[visible[q]] || !scalar(input[visible[q]].op->ops[0]) || !work) {
+                    safe_reads=false; break;
+                }
+                const MemorySSA ssa(cfg,entry,q,work,r,[&](unsigned n){return slots[n].write;});
+                if (ssa.bounded()) { safe_reads=false; break; }
+                const auto defs=ssa.sources();
+                if (defs.unresolved || defs.from_entry || defs.writers.size()!=1 || defs.writers[0]!=p) {
+                    safe_reads=false; break;
+                }
+                uses.push_back(q);
+            }
+            if (!safe_reads || uses.size()<2) continue;
+            const auto name="v"+std::to_string(next_name++);
+            locked[i]=true;
+            replacements.emplace(i,name+"=[rsp"+display::hex_offset(mem.mem.disp.value)+"]="+
+                                   ZydisRegisterGetString(src.reg.value)+";");
+            for (auto q:uses) {
+                const auto j=visible[q];
+                locked[j]=true;
+                replacements.emplace(j,std::string(ZydisRegisterGetString(input[j].op->ops[0].reg.value))+
+                                       "="+name+";");
+                body.ordered_inputs[input[j].rva].push_back(input[i].rva);
+            }
+        }
+    }
 
     // Admit only balanced leaf frames. Every access to a local must be
     // a plain fixed MOV. In particular, computing a stack address, saving
@@ -330,6 +443,7 @@ struct Projection {
                 body.ordered_inputs[input[j].rva].push_back(input[visible[w]].rva);
             }
         }
+        snapshots(slots,first,last);
     }
 
     void finish() {
@@ -358,6 +472,7 @@ void path_expressions(const Image &image,const FunctionCode &code,FunctionBody &
     Projection pass(image,code,cfg,body);
     pass.slots();
     pass.copies();
+    pass.shared_values();
     pass.finish();
 }
 } // namespace dfa::native::ir

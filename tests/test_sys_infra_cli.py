@@ -4,11 +4,27 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import struct
 import tempfile
 
 from test_native_query import image, program
 from test_native_elf import image as elf_image
 from test_native_export_loop import exported, leaf
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"tools"))
+from expand_session import expand
+
+
+def packed_catalog(names):
+    data = exported(leaf())
+    struct.pack_into("<IIIIII", data,0x410,1,3,3,0x2040,0x2050,0x2060)
+    for index, name in enumerate(names):
+        struct.pack_into("<I", data,0x440+index*4,0x1000+index)
+        struct.pack_into("<I", data,0x450+index*4,0x2080+index*32)
+        struct.pack_into("<H", data,0x460+index*2,index)
+        offset = 0x480+index*32
+        data[offset:offset+len(name)+1] = name+b"\0"
+    return data
 
 
 def decode_delta(line):
@@ -110,6 +126,35 @@ def check(exe, root):
     assert json.loads(run(pe, "--asm=entry", "--json=v1").stdout)["lines"][0]["rva"] == 0x1000
     default = json.loads(run(pe, "--session", stdin=b"explain entry\n").stdout)
     assert default == stream("explain entry")[0] and default["schema_version"] == "2.0"
+    run(pe, "--session=refs", "--json=v1", stdin=b"", status=2)
+    pages = (b"explain entry\nfunctions * 1\nnext\nasm entry 1\nbytes entry 4\n"
+             b"explain detail=full entry\nexplain slice:back:entry,return\n"
+             b"explain entry,entry\ncalls entry\nexplain entry\n")
+    for switches in [(), ("--source-map=full",)]:
+        standard = run(pe, "--session", *switches, stdin=pages)
+        packed = run(pe, "--session=refs", *switches, stdin=pages)
+        dec = list(map(json.loads, packed.stdout.splitlines()))
+        assert any("view2" in response for response in dec) or switches, dec
+        assert [expand(x) for x in reversed(dec)] == list(map(json.loads, standard.stdout.splitlines()))[::-1]
+    assert expand({"view2": ["f   a\nb"]})["lines"][0] == {"at": "0xf", "text": "  a\nb"}
+    packed_pe = root/"catalog-packed.dll"
+    for last in (b"kernel32.dll!Baz", b"0!Baz"):
+        packed_pe.write_bytes(packed_catalog([b"kernel32.dll!Foo", b"kernel32.dll!Bar", last]))
+        record = json.loads(run(packed_pe, "--session=refs", stdin=b"exports * 4\n").stdout)
+        assert ("dll" in record) == (last != b"0!Baz")
+        assert record["view2"][1].startswith("+1 ")
+        assert expand(record) == stream("exports * 4", path=packed_pe)[0]
+    dictionary = {"view2": ["40 0!foo", "+999 0!bar", "1 0!baz"], "dll": ["abc.dll"]}
+    assert expand(dictionary)["lines"][1] == {"at": hex(64+999), "text": "abc.dll!bar"}
+    for invalid in ({"view2": ["+1 bad"]}, {"view2": ["1 x", "+1000 x"]},
+                    {"view2": ["1 1!foo"], "dll": ["a.dll"]}, {"view2": ["ffffffff x", "+1 bad"]},
+                    {"rows2": []}, {"view2": ["0x10 t"]},
+                    {"view2": [], "coverage": {}}, {"view2": ["f"]}):
+        try:
+            expand(invalid)
+        except ValueError:
+            continue
+        raise AssertionError(invalid)
     concise, expanded = stream("explain entry", "explain detail=full entry")
     rows = run(pe, "--session", "--detail=full", stdin=b"explain entry\nexplain detail=compact entry\n")
     assert list(map(json.loads, rows.stdout.splitlines())) == [expanded, concise]

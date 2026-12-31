@@ -63,6 +63,30 @@ struct Node {
     unsigned marks=0;
     bool inputs=false,propagated=false,controlled=false;
 };
+// A short ID embeds both the branch address and the arm, so skip/limit
+// can never separate a row from the evidence needed to interpret it.
+std::string expression(const Image &image,U32 pc,const MicroOp &op) {
+    if (!op || op.ins->encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins->address_width!=64 ||
+        op.ins->operand_count_visible!=2 || op.operands.size()<2 || micro::opaque(*op.ins) ||
+        (op.ins->attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_REP|
+                            ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE|ZYDIS_ATTRIB_HAS_BND))) return {};
+    switch (op.ins->mnemonic) {
+    case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_CMP:
+    case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD:
+    case ZYDIS_MNEMONIC_MOVZX: break;
+    default: return {};
+    }
+    for (const auto &v:op.operands.first(2)) {
+        if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (gpr_number(v.reg.value)<0 ||
+            gpr_number(v.reg.value)>=16)) return {};
+        if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && op.ins->mnemonic!=ZYDIS_MNEMONIC_LEA &&
+            op.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+    }
+    FunctionOp stmt{};
+    stmt.ins=*op.ins;
+    std::copy_n(op.operands.begin(),2,stmt.ops);
+    return slice_assignment(image,pc,stmt);
+}
 struct Slice {
     const Image &image;
     const FunctionCFG &cfg;
@@ -78,7 +102,7 @@ struct Slice {
     std::vector<unsigned> pending;
     std::set<std::string> gaps;
     AbiBudget budget{SliceLimits::work};
-    std::string assumption;
+    std::string assumption,brief;
     std::set<unsigned> entry_regs;
     bool entry_flags=false,entry_stack=false;
 
@@ -313,9 +337,11 @@ struct Slice {
             if (ahead) {
                 if (cfg.instructions[i].no_return) return false;
                 assumption="assumes call returns in RAX";
+                brief="?call->rax";
                 next(i,{Variable::Register,0,~Bits{}});
             } else {
                 assumption="possible ABI GPR inputs";
+                brief="?ABI:gpr";
                 for (auto id:abi.gprs) add(i,{Variable::Register,id,~Bits{}});
                 gap("call argument use, stack and vector inputs unverified");
                 inputs(i);
@@ -324,6 +350,7 @@ struct Slice {
         }
         if (name=="ret" || name=="return") {
             assumption="possible RAX result";
+            brief="?ret=rax";
             bool found=false;
             for (unsigned p=0;p<cfg.instructions.size();++p) {
                 if (i!=entry && p!=i) continue;
@@ -366,6 +393,8 @@ struct Slice {
                 if (named && (!p.bits || p.bits>64 || !decl->floating_parameter(root,j,p.bits).empty())) return false;
                 assumption=(named ? "assumes declared " : "assumes integer ")+std::string(name)+
                     " in "+ZydisRegisterGetString(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+abi.gprs[j]));
+                if (!named) brief="?int "+std::string(name)+"="+
+                    ZydisRegisterGetString(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+abi.gprs[j]));
                 mark(i,Node::Seed);
                 add(i,{Variable::Register,abi.gprs[j],named ? low_bits(p.bits) : ~Bits{}},ahead);
                 return true;
@@ -407,6 +436,7 @@ struct Slice {
         if (!budget.remaining) gap("slice work limit");
         for (auto i:pending)
             if (guards[cfg.owner[i]].size()>SliceLimits::guards_per_row) gap("guard display limit");
+        const bool compact=request.mode==NativeMode::Explain;
         unsigned count=0;
         for (unsigned i=0;i<nodes.size();++i) {
             const auto flags=nodes[i].marks;
@@ -430,7 +460,9 @@ struct Slice {
             else {
                 char buf[256]{};
                 const auto op=read(i);
-                if (op && ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&intel_decoder().formatter,
+                const auto expr=compact ? expression(image,ip(i),op) : std::string{};
+                if (!expr.empty()) line+=expr;
+                else if (op && ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&intel_decoder().formatter,
                     op.ins,op.operands.data(),op.ins->operand_count_visible,buf,sizeof(buf),
                     image.pe.image_base+ip(i),nullptr))) line+=buf;
                 else {line+="?";gap("instruction unavailable");}
@@ -439,16 +471,17 @@ struct Slice {
             for (const auto &g:guards[cfg.owner[i]]) {
                 if (shown++>=SliceLimits::guards_per_row) {line+=" [more guards unresolved]";break;}
                 const auto &block=cfg.blocks[g.branch];
-                if (last==g.branch) {line.pop_back();line+=" or ";}
+                if (last==g.branch) {line.pop_back();line+=compact ? "|" : " or ";}
+                else if (compact) line+=" [@"+hex_rva(ip(block.last))+":";
                 else line+=" [via "+at(ip(block.last))+" ";
-                if (block.taken==g.via) line+="taken";
-                else if (block.fall==g.via) line+="fall";
+                if (block.taken==g.via) line+=compact ? "T" : "taken";
+                else if (block.fall==g.via) line+=compact ? "F" : "fall";
                 else line+=at(ip(cfg.blocks[g.via].first));
                 last=g.branch;
                 line+="]";
             }
-            if (!assumption.empty()) line+=" ["+assumption+"]";
-            if (result_return.contains(i) && !assumption.starts_with("possible RAX")) line+=" [possible RAX result]";
+            if (!assumption.empty()) line+=" ["+(compact && !brief.empty() ? brief : assumption)+"]";
+            if (result_return.contains(i) && !assumption.starts_with("possible RAX")) line+=compact ? " [?ret=rax]" : " [possible RAX result]";
             answer.lines.push_back({ip(i),std::move(line)});
             if (request.source_map) {
                 answer.lines.back().has_sources=true;

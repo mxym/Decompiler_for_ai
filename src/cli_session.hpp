@@ -163,6 +163,7 @@ struct StreamOptions {
     std::string_view path;
     bool big_only=false,little_only=false;
     std::uint32_t budget_rows=0;
+    bool refs=false;
 };
 
 inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOptions options) {
@@ -338,6 +339,7 @@ inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOpti
         if (compact && request.mode==M::Calls) compact_import_calls(answer.lines);
         if (compact && request.mode==M::Fields) compact_field_sites(answer.lines);
         JsonFormat format{options.v2,mixed,compact,source};
+        format.pack_rows=options.refs;
         format.previous_scope=compact && !options.v2 ? &prior_scope : nullptr;
         format.path=options.path;
         format.stage=mixed ? "session" : "batch";

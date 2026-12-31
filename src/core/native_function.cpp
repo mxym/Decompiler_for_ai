@@ -3,9 +3,12 @@
 #include "discovery/shape_evidence.hpp"
 #include "cfg/transfer_coverage.hpp"
 #include "display/body_notes.hpp"
+#include "display/call_annotation.hpp"
 #include "display/native_display.hpp"
+#include "display/atomic_statement.hpp"
 #include "display/vector_display.hpp"
-#include "ir/local_expressions.hpp"
+#include "ir/value_runs.hpp"
+#include "ir/program_slice.hpp"
 #include "ir/move_groups.hpp"
 #include "metadata/language_metadata.hpp"
 #include "display/compiler_noise.hpp"
@@ -1155,8 +1158,8 @@ std::string format_statement(const Image &image,std::uint32_t ip,const FunctionO
     const bool tight=compact || (visible && !image.legacy_text);
     const char *assign = tight ? "=" : " = ";
     const char *end = compact ? "" : ";";
-    if (!image.legacy_text && display::liftable_vector(op)) {
-        auto text=display::vector_statement(op,compact,[&](unsigned i){return value(image,ip,op,op.ops[i]);});
+    if (!image.legacy_text && display::liftable_vector(image,op)) {
+        auto text=display::vector_statement(image,op,compact,[&](unsigned i){return value(image,ip,op,op.ops[i]);});
         if (!text.empty()) return text;
         const auto raw=assembly_text(intel_decoder().formatter,image,ip,op,compact,repeated_call);
         return compact ? raw : "asm { "+raw+" }";
@@ -1999,6 +2002,10 @@ bool consumes_update(const Image &image,const BodyRow &row,decltype(FunctionCode
         op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || row.op->ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
         row.op->ops[0].reg.value!=op.ops[0].reg.value ||
         full_register(op.ops[0].reg.value)==ZYDIS_REGISTER_RSP) return false;
+    // The ordinary update expression returns a value only. A following
+    // SETcc/ADC must still see the arithmetic flags from this instruction.
+    if (!image.legacy_text && !image.is_macho() && op.ins.cpu_flags &&
+        (op.live_flags_after&written_flags(*op.ins.cpu_flags))) return false;
     const auto first=row.op->ins.mnemonic,m=op.ins.mnemonic;
     if (first!=ZYDIS_MNEMONIC_MOV && op.ops[0].size<32) return false;
     // A two-instruction row carries the offset of its second note.
@@ -3734,7 +3741,7 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
         } else if (vector_transfer(op)) {
             append(ip,BodyRowKind::Vector,&op);
             meaningful=true;
-        } else if (!image.legacy_text && display::liftable_vector(op)) {
+        } else if (!image.legacy_text && display::liftable_vector(image,op)) {
             append(ip,BodyRowKind::Statement,&op);
             meaningful=true;
         } else {
@@ -5906,6 +5913,7 @@ void append_block(std::string &out,std::string_view text,bool compact) {
 // offsets into the growing answer, never mutate the cached row. A name
 // change or a hash collision just prints the annotation again.
 struct PageCalls {
+    display::ImportAnnotations imports;
     struct Seen {
         std::size_t offset=0,length=0;
     };
@@ -6262,6 +6270,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         if (row.indented)
             line.text.append(mode==NativeMode::Explain ? row.indented-unsigned(body.dedent) :
                              image.legacy_text ? 2u*row.indented : row.indented,' ');
+        if (!compact && row.ordered_label) line.text+="L"+hex_rva(row.rva)+": ";
         // Keep new string evidence out of call projection, condition folding,
         // view choice and the shared cache. Only decorate a surviving row.
         // A single call has no preceding setup in view. Keep any
@@ -6333,8 +6342,19 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             }
         };
         auto &action=brief_calls && row.has_action() ? body.compact_at(row.inline_action-1) : row;
-        if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
-            line.text.append("asm { ").append(text).append(" }");
+        if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly) {
+            std::string atomic;
+            if (!image.legacy_text && !image.is_macho() && !image.project && row.op && row.count==1)
+                atomic=display::locked_statement(*row.op,[&](unsigned k) {
+                    return value(image,row.rva,*row.op,row.op->ops[k],row.op->ops[0].size);
+                });
+            if (atomic.empty()) line.text.append("asm { ").append(text).append(" }");
+            else line.text+=atomic;
+        }
+        else if (!compact && !image.project && !image.legacy_text && !image.is_macho() &&
+                 row.op && row.op->direct && row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
+                 text.starts_with("call(image+0x"))
+            calls.imports.append(line.text,text,*row.op->direct);
         else if (brief_calls && action.op && action.op->direct && action.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
             // An inline guard and its action can have different cache
             // histories. Use the actual action, never parse the condition.
@@ -6374,6 +6394,14 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     return answer;
 }
 } // namespace
+
+// Shared single-instruction formatter, without whole-body substitutions.
+std::string slice_assignment(const Image &image,std::uint32_t pc,const FunctionOp &op) {
+    if (op.ins.mnemonic==ZYDIS_MNEMONIC_TEST || op.ins.mnemonic==ZYDIS_MNEMONIC_CMP)
+        return std::string("flags=")+ZydisMnemonicGetString(op.ins.mnemonic)+"("+
+               value(image,pc,op,op.ops[0],op.ops[0].size)+","+value(image,pc,op,op.ops[1],op.ops[0].size)+")";
+    return format_statement(image,pc,op,true,false,true);
+}
 
 // The two rows are consecutive *on this arm*. An unconditional edge
 // may connect them, and other arms may share the second operation.
@@ -8056,6 +8084,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             if (!code.switches.empty()) order_case_updates(image,code,*body);
             if (code.back_edge) structure_cycles(image,code,*body,false);
             ir::ordered_expressions(image,code,*body);
+            ir::value_runs(image,code,*body,format_statement);
+            ir::ordered_regions(image,code,*body,[&](BodyRow row) {
+                return render_row(image,code,*body,row,false);
+            });
             body->ordered_checked=true;
         }
         assembly=mode==NativeMode::Explain && code.operand_names.empty() && prefer_assembly(image,code,*body);

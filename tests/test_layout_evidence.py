@@ -15,6 +15,9 @@ def check(exe, root):
     load = pe.add("8b 41 08 c3")
     byte = pe.add("88 51 0a c3")
     both, (a, b) = pe.caller("48 89 cb 8b 41 04", load, "48 89 d9", byte)
+    store = pe.add("89 51 08 c3")
+    agreeing, _ = pe.caller("48 89 cb", load, "48 89 d9", store)
+    collision, _ = pe.caller("48 89 cb 88 51 09", load, "48 89 d9", store)
     different, _ = pe.caller("48 89 d3", load, "48 89 d9", byte)
     same, _ = pe.caller("48 89 d3", load, "48 89 d9", load)
     overlap = pe.add("48 8b 41 08 89 51 0a c3")
@@ -53,6 +56,11 @@ def check(exe, root):
     assert "observed arg1+$8 read32" in text(load)
     assert text(both).count("owners=3") == 3 and text(both).count("union candidate") == 2
     assert text(overlap).count("partial access") == 2
+    assert text(agreeing).count("possible field_$8") == 2, text(agreeing)
+    assert all("same offset/width in 2 bodies" in r["text"]
+               for r in view(agreeing, "--detail=full")["lines"])
+    for unrelated in (collision, different, same, twice, repeated):
+        assert "field_$" not in text(unrelated), text(unrelated)
     assert "owners" not in text(different) and "union" not in text(different)
     assert "arg1+$8" in text(same) and "arg2+$8" in text(same) and "owners" not in text(same)
     assert "union" not in text(repeated) and len(lines(repeated)) == 2

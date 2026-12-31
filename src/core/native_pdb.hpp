@@ -25,6 +25,7 @@ public:
     std::optional<DebugTypes::Function> lookup(const Image &image,std::uint32_t entry,
                                                DebugTypes::ReturnHint *hint=nullptr,Locals *locals=nullptr,
                                                DebugTypes::EntryEvidence *evidence=nullptr);
+    std::vector<DebugTypes::RecordLayout> record_layouts(const Image &,std::uint32_t entry,DebugTypes::RecordFilter);
     static bool valid_name(std::string_view name);
     static DebugTypes::MemberOperator member_operator(std::string_view name);
     static std::string_view template_owner(std::string_view method);

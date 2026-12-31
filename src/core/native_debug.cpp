@@ -192,8 +192,9 @@ struct Cursor {
 
 enum Tag : U16 { Array=1,Class=2,Enumeration=4,Parameter=5,Member=0x0d,Pointer=0x0f,Reference=0x10,CompileUnit=0x11,Structure=0x13,
                  Callable=0x15,Typedef=0x16,Union=0x17,Variadic=0x18,Inheritance=0x1c,Subrange=0x21,Base=0x24,Const=0x26,Subprogram=0x2e,
-                 TemplateType=0x2f,TemplateValue=0x30,Local=0x34,Volatile=0x35,Restrict=0x37,
+                 TemplateType=0x2f,TemplateValue=0x30,Local=0x34,Volatile=0x35,Restrict=0x37,Namespace=0x39,
                  GnuTemplate=0x4106,GnuTemplatePack=0x4107 };
+constexpr U16 rust_language=0x1c;
 enum Attr : U16 { Storage=2,Name=3,Ordering=9,ByteSize=0x0b,BitOffset=0x0c,BitSize=0x0d,LowPC=0x11,HighPC=0x12,
                   Language=0x13,ConstValue=0x1c,LowerBound=0x22,StartScope=0x2c,BitStride=0x2e,UpperBound=0x2f,
                   Origin=0x31,Artificial=0x34,Convention=0x36,Count=0x37,Location=0x38,Declaration=0x3c,
@@ -483,6 +484,7 @@ struct ListCursor {
 struct UnitContents {
     Bytes data,strings,offsets,addresses,locations;
     U64 base_pc=absent,loc_base=absent;
+    U16 language=0;
     bool legacy=false,c_family_arrays=false;
 
     U64 address(Value v) const { return address_of(addresses,v); }
@@ -570,7 +572,10 @@ struct UnitIndex : UnitContents {
                     break;
                 case Declaration: declaration=v.value!=0; break;
                 case Language:
-                    if (!index) c_family_arrays=v.constant() && c_family_array_defaults(v.value);
+                    if (!index && v.constant() && v.value<=UINT16_MAX) {
+                        language=static_cast<U16>(v.value);
+                        c_family_arrays=c_family_array_defaults(v.value);
+                    }
                     break;
                 case StringsBase:
                     if (!index) offsets=contribution(sections.offsets,v.value,4);
@@ -990,6 +995,7 @@ struct Builder {
     std::size_t lifetime=std::string_view::npos;
     bool generic_lifetime=false;
     U32 template_parameter=0;
+    bool record_layout_projection=false;
     bool members_full() const {
         return result.members.size()>=ordinary_limit+floating_members+matrix_members;
     }
@@ -1450,7 +1456,7 @@ struct Builder {
             while (member_start && result.members[member_start-1].record==record.name) --member_start;
         }
         auto inherited=first;
-        unit.children(die,[&](const Die &child) {
+        const auto visit=[&](const Die &child) {
             require(++examined<=4096);
             if (child.tag==Inheritance) {
                 require(!member_seen && !child.invalid && !child.declaration && depth+1<enclosing.size());
@@ -1476,7 +1482,7 @@ struct Builder {
                         8ull*child.location>=end_bit);
                 fixed_base=true;
                 std::string qualifier;
-                if (bases>1) {
+                if (bases>1 && !record_layout_projection) {
                     const auto owner=unit.name(parent);
                     require(record_name(owner) && prefix.size()+owner.size()+1<=96);
                     qualifier=prefix+std::string(owner)+".";
@@ -1509,6 +1515,7 @@ struct Builder {
             member_seen=true;
             require(!child.invalid);
             if (child.artificial) {
+                require(!record_layout_projection);
                 // GCC and Clang describe the vptr as an artificial pointer
                 // to a function-pointer slot. Never render it as a user field.
                 require(!end_bit && die.size>=8 && vtable_slot(die,child));
@@ -1524,6 +1531,7 @@ struct Builder {
             // enclosing record. Legacy DW_AT_bit_offset starts at the
             // high end of its storage unit on little-endian x86-64.
             if (child.bit_size || child.bit_offset!=UINT32_MAX) {
+                require(!record_layout_projection);
                 require(child.bit_size && child.bit_offset!=UINT32_MAX);
                 U64 begin=child.bit_offset;
                 const auto value=child.type ? type(child.type,2) : FieldType{};
@@ -1554,6 +1562,18 @@ struct Builder {
             require(8ull*child.location>=end_bit && child.location<=die.size);
             // Locals still have a one-dimensional-only field representation.
             const auto value=type(child.type,record.nested ? 2 : 1,false,false,!fields);
+            if (record_layout_projection) {
+                if (!value.bytes && child.type) {
+                    const auto &zero=unalias(child.type);
+                    if (unit.language==rust_language && (zero.tag==Class || zero.tag==Structure) &&
+                        !zero.size && !zero.invalid && !zero.declaration) {
+                        unit.children(zero,[&](const Die &item) {require(item.tag!=Member && item.tag!=Inheritance);});
+                        return;
+                    }
+                }
+                require(value.bytes && (!child.size || child.size==value.bytes) &&
+                        (value.embedded || !value.spelling.empty()));
+            }
             // A flexible trailing array can start at sizeof(record). It
             // provides no elements, but earlier members remain usable.
             if (child.location==die.size && child.after==die.after && !value.bytes &&
@@ -1564,8 +1584,11 @@ struct Builder {
             if (!value.bytes || members_full() || (value.floating() && floating_members>=extra_limit) ||
                 (value.array_columns && matrix_members>=extra_limit)) return;
             if ((value.array_count || value.floating()) && child.size && child.size!=value.bytes) return;
-            const auto name=unit.name(child);
-            if (!identifier(name) || prefix.size()+name.size()>96) return;
+            auto name=unit.name(child);
+            if (record_layout_projection && !child.name.form && value.union_id) name="<anonymous union>";
+            if (record_layout_projection) require(!name.empty() && (!value.embedded || depth+1<enclosing.size()));
+            if ((!identifier(name) && !(record_layout_projection && name=="<anonymous union>")) ||
+                prefix.size()+name.size()>96) return;
             const auto path=prefix+std::string(name);
             if (value.embedded) {
                 if (depth+1<enclosing.size()) {
@@ -1593,7 +1616,20 @@ struct Builder {
                 if (fields && !value.union_id && !value.floating())
                     fields->push_back({path,base+child.location,value.bytes,value.array_count});
             }
-        });
+        };
+        if (record_layout_projection && unit.language==rust_language) {
+            // Rust source member order need not equal layout order. Check
+            // the recorded byte intervals in order, including overlap.
+            std::vector<const Die *> ordered;
+            unit.children(die,[&](const Die &child) {
+                require(child.tag!=Inheritance);
+                if (child.tag!=Member) return;
+                require(ordered.size()<DebugTypes::RecordLayoutLimits::fields);
+                ordered.push_back(&child);
+            });
+            std::stable_sort(ordered.begin(),ordered.end(),[](auto a,auto b){return a->location<b->location;});
+            for (const auto child:ordered) visit(*child);
+        } else unit.children(die,visit);
         return {end_bit,virtual_tail};
     }
     static constexpr std::array<const char *,16> regs{
@@ -2523,6 +2559,46 @@ struct DebugTypes::State {
         load(target);
         return limit;
     }
+
+    struct Body {
+        const UnitIndex *unit=nullptr;
+        const Unit::Function *function=nullptr;
+        std::optional<std::pair<U32,U32>> range;
+    };
+    Body body(const Image &image,U32 entry,std::size_t code_bytes,EntryEvidence *evidence=nullptr) {
+        Body found;
+        if (!code_bytes || image.pe.image_base>UINT64_MAX-entry) return found;
+        const auto va=image.pe.image_base+entry;
+        const auto covered=select(va);
+        if (!covered) {
+            if (evidence) *evidence=EntryEvidence::Absent;
+            return found;
+        }
+        auto limit=*covered;
+        if (recent.front().units.empty()) return found;
+        for (const auto &unit:recent.front().units) {
+            const auto &functions=unit.functions;
+            auto it=std::lower_bound(functions.begin(),functions.end(),va,
+                                     [](const auto &fn,U64 key){return fn.start<key;});
+            require(it==functions.begin() || it[-1].furthest<=va);
+            if (it!=functions.end() && it->start==va) {
+                if (evidence) *evidence=EntryEvidence::Declared;
+                require(!found.unit && it->size && it->size<=code_bytes);
+                found.unit=&unit;
+                found.function=&*it++;
+            }
+            if (it!=functions.end()) limit=std::min(limit,it->start);
+        }
+        if (!found.unit) {
+            if (evidence) *evidence=EntryEvidence::Absent;
+            return found;
+        }
+        if (found.function->size>limit-va) return {};
+        found.range=image.function_range(entry);
+        if (found.range)
+            require(found.range->first==entry && found.function->size<=found.range->second-entry);
+        return found;
+    }
 };
 
 void DebugTypes::names(const Image &image,debug::Names &out) {
@@ -2553,6 +2629,107 @@ DebugTypes::DebugTypes(const Image &image) {
     }
 }
 DebugTypes::~DebugTypes()=default;
+
+std::vector<DebugTypes::RecordLayout> DebugTypes::record_layouts(const Image &image,U32 entry,RecordFilter filter) {
+    std::vector<RecordLayout> result;
+    if (!state || state->index_unreadable || !filter) return result;
+    try {
+        const auto selected=state->body(image,entry,image.at(entry,true).size());
+        if (!selected.unit || selected.function->split) return result;
+        Unit view(*selected.unit);
+        RecordLanguage language;
+        switch (view.language) {
+        case 0x04: case 0x19: case 0x1a: case 0x21: case 0x2a: case 0x2b:
+            language=RecordLanguage::Cpp;
+            break;
+        case rust_language:
+            language=RecordLanguage::Rust;
+            break;
+        default: return result;
+        }
+        Builder declaration{view,state->layouts,{},{}};
+        const auto &function=view.at(selected.function->index);
+        const auto &source=declaration.origin(function);
+        const auto project=[&](U32 ref,std::string_view variable,RecordBinding binding) {
+            if (!ref || result.size()>=RecordLayoutLimits::objects) return;
+            try {
+                auto reference=RecordReference::Value;
+                const Die *record=nullptr;
+                for (unsigned depth=0;depth<24;++depth) {
+                    const auto &type=view.get(ref);
+                    require(!type.invalid && !type.declaration && !type.bit_size && type.bit_offset==UINT32_MAX);
+                    if (type.tag==Class || type.tag==Structure) {
+                        record=&type;
+                        break;
+                    }
+                    if (type.tag==Pointer || type.tag==Reference) {
+                        require(reference==RecordReference::Value && (!type.size || type.size==8));
+                        reference=type.tag==Pointer ? RecordReference::Pointer : RecordReference::Reference;
+                    } else require(type.tag==Typedef || type.tag==Const || type.tag==Volatile || type.tag==Restrict);
+                    if (!type.type) return;
+                    ref=type.type;
+                }
+                if (!record || !record->size) return;
+                const auto name=view.spelling(record->name,RecordLayoutLimits::name_bytes);
+                if (name.empty() || !filter(language,name) ||
+                    !std::ranges::all_of(name,[](unsigned char c){return c>=32 && c<127;})) return;
+
+                // Follow the existing subtree boundaries. Decode only the
+                // enclosing namespaces and charge skipped siblings as work.
+                std::string qualified;
+                for (U32 i=1;i<record->index;) {
+                    view.charge(sizeof(UnitIndex::Node));
+                    const auto after=selected.unit->nodes[i].after;
+                    if (after<=record->index) {
+                        i=after;
+                        continue;
+                    }
+                    const auto &scope=view.at(i++);
+                    const auto part=view.name(scope);
+                    require(scope.tag==Namespace && !scope.invalid && identifier(part) &&
+                            qualified.size()+part.size()+2+name.size()<RecordLayoutLimits::name_bytes);
+                    qualified+=part;
+                    qualified+="::";
+                }
+                qualified+=name;
+                Builder fields{view,state->layouts,{},{}};
+                fields.record_layout_projection=true;
+                const Builder::Record root{qualified,record->offset,record->size,false};
+                if (fields.members(root,*record,0,0,{}).virtual_tail || fields.result.members.empty() ||
+                    fields.result.members.size()>RecordLayoutLimits::fields) return;
+                result.push_back({std::move(qualified),std::string(variable),record->size,language,binding,reference,
+                                  RecordSource::Dwarf,std::move(fields.result.members)});
+            } catch (const Unavailable &) {} // an unsupported layout is not evidence about another declaration
+        };
+        project(function.type ? function.type : source.type,"",RecordBinding::Result);
+        unsigned declarations=0;
+        unsigned parameters=0;
+        view.children(function,[&](const Die &local) {
+            if (++declarations>RecordLayoutLimits::declarations || result.size()>=RecordLayoutLimits::objects)
+                throw Unavailable{};
+            if (local.tag!=Parameter && local.tag!=Local) return;
+            parameters+=local.tag==Parameter;
+            if (local.invalid || local.declaration || local.scoped) return;
+            try {
+                const auto &origin=declaration.origin(local);
+                const auto name=view.name(local.name.form ? local : origin);
+                if (identifier(name)) project(local.type ? local.type : origin.type,name,
+                    local.tag==Parameter ? RecordBinding::Parameter : RecordBinding::Local);
+            } catch (const Unavailable &) {}
+        });
+        // Declaration-only parameters are common in an out-of-class body.
+        // Only use that list when the concrete scope supplied no parameter.
+        if (!parameters && source.offset!=function.offset)
+            view.children(source,[&](const Die &param) {
+                if (++declarations>RecordLayoutLimits::declarations || result.size()>=RecordLayoutLimits::objects)
+                    throw Unavailable{};
+                if (param.tag==Parameter && !param.invalid && identifier(view.name(param)))
+                    project(param.type,view.name(param),RecordBinding::Parameter);
+            });
+    } catch (const Unavailable &) {}
+    return result;
+}
+
 std::string DebugTypes::ReturnHint::description() const {
     std::string text=source==Source::MsExport ? "MSVC export return " :
                      source==Source::Pdb ? "PDB return " : "DWARF return ";
@@ -2574,39 +2751,9 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
     if (evidence) *evidence=state ? EntryEvidence::Uncertain : EntryEvidence::Unavailable;
     if (!state || state->index_unreadable) return {};
     const auto code=image.at(entry,true);
-    if (code.empty() || image.pe.image_base>UINT64_MAX-entry) return {};
-    const auto va=image.pe.image_base+entry;
     try {
-        const auto covered=state->select(va);
-        if (!covered) {
-            if (evidence) *evidence=EntryEvidence::Absent;
-            return {};
-        }
-        auto limit=*covered;
-        if (state->recent.front().units.empty()) return {};
-        const UnitIndex *selected=nullptr;
-        const Unit::Function *function=nullptr;
-        for (const auto &unit:state->recent.front().units) {
-            const auto &functions=unit.functions;
-            auto it=std::lower_bound(functions.begin(),functions.end(),va,
-                                     [](const auto &fn,U64 key){return fn.start<key;});
-            require(it==functions.begin() || it[-1].furthest<=va);
-            if (it!=functions.end() && it->start==va) {
-                if (evidence) *evidence=EntryEvidence::Declared;
-                require(!selected && it->size && it->size<=code.size());
-                selected=&unit;
-                function=&*it++;
-            }
-            if (it!=functions.end()) limit=std::min(limit,it->start);
-        }
-        if (!selected) {
-            if (evidence) *evidence=EntryEvidence::Absent;
-            return {};
-        }
-        if (function->size>limit-va) return {};
-        const auto range=image.function_range(entry);
-        if (range)
-            require(range->first==entry && function->size<=range->second-entry);
+        const auto [selected,function,range]=state->body(image,entry,code.size(),evidence);
+        if (!selected) return {};
         Unit view(*selected);
         Builder builder{view,state->layouts,{},{}};
         builder.register_inputs=register_inputs && image.is_elf();

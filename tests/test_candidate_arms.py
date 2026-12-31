@@ -41,6 +41,17 @@ def check(exe, root):
                 break
             skip = part["next"]["skip"]
         assert shown == arms, shown
+    # The sixth row can expose a flag consumer or another access.
+    # A seventh row must use the exact indexed continuation.
+    struct.pack_into("<iiii", data, 0x440, -0x1020, -0x1020, -0x1020, 0)
+    for stores in (5, 6):
+        code = bytes.fromhex("89 01 "*stores+"c3")
+        data[0x220:0x220+len(code)] = code
+        path.write_bytes(data)
+        arm = page(*opts, "--native-limit=100", "--source-map=full")["lines"][-1]
+        assert arm["src"] == [[hex(0x1020+2*i) for i in range(6)]]
+        assert arm["text"].count("[rcx]=eax") == stores
+        assert ("... see 0x100e[0]" in arm["text"]) == (stores == 6)
     # A branch back into the primary stream cannot start a new arm.
     struct.pack_into("<iiii", data, 0x440, -0x1040, -0x1040, -0x1040, 0)
     path.write_bytes(data)

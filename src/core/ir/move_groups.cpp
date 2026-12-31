@@ -51,20 +51,46 @@ Spelling setup(const Image &image,const FunctionCode &code,auto get) {
         const auto m=op.ins.mnemonic;
         std::string term;
         if (m==ZYDIS_MNEMONIC_MOV && small(s)) term=std::to_string(s.imm.value.u);
+        // The only possibly faulting operation is first. Every later
+        // component is independent and total. In particular this is
+        // never a gather or a reordering of memory relative to writes.
+        else if (!n && (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX ||
+                        m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD) &&
+                 s.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                 s.mem.type==ZYDIS_MEMOP_TYPE_MEM && s.mem.index==ZYDIS_REGISTER_NONE &&
+                 s.mem.base>=ZYDIS_REGISTER_RAX && s.mem.base<=ZYDIS_REGISTER_R15 &&
+                 (s.mem.segment==ZYDIS_REGISTER_SS || s.mem.segment==ZYDIS_REGISTER_DS) &&
+                 (m==ZYDIS_MNEMONIC_MOV ? d.size==s.size : s.size<d.size)) {
+            const auto base=gpr_number(s.mem.base);
+            if (base==dst || base<0 || base>=16) break;
+            used|=1u<<base;
+            term="["+name(s.mem.base)+display::hex_offset(s.mem.disp.value)+"]";
+            if (m!=ZYDIS_MNEMONIC_MOV)
+                term=(m==ZYDIS_MNEMONIC_MOVZX ? "u" : "i")+std::to_string(s.size)+"("+term+")";
+        }
         else if (m==ZYDIS_MNEMONIC_XOR && s.type==ZYDIS_OPERAND_TYPE_REGISTER && d.reg.value==s.reg.value) {
             const auto op_ir=micro_op(image,code,row->rva,op);
             if (!op_ir || (op_ir.flags().written&op.live_flags_after) || op_ir.gpr(dst).zero!=UINT64_MAX) break;
             term="0";
         } else {
             const bool addr=m==ZYDIS_MNEMONIC_LEA && s.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                s.mem.type==ZYDIS_MEMOP_TYPE_AGEN && s.mem.index==ZYDIS_REGISTER_NONE &&
-                s.mem.base!=ZYDIS_REGISTER_RIP && d.size==64;
+                s.mem.type==ZYDIS_MEMOP_TYPE_AGEN && s.mem.base>=ZYDIS_REGISTER_RAX &&
+                s.mem.base<=ZYDIS_REGISTER_R15;
             if (!addr && (m!=ZYDIS_MNEMONIC_MOV || s.type!=ZYDIS_OPERAND_TYPE_REGISTER || d.size!=s.size)) break;
             const auto r=addr ? s.mem.base : s.reg.value;
             const int src=gpr_number(r);
             if (src<0 || src>=16 || dst==src || (written&(1u<<src))) break;
             term=name(r);
-            if (addr) term+=display::hex_offset(s.mem.disp.value);
+            if (addr) {
+                if (s.mem.index!=ZYDIS_REGISTER_NONE) {
+                    const int idx=gpr_number(s.mem.index);
+                    if (idx<0 || idx>=16 || idx==dst || !s.mem.scale || (written&(1u<<idx))) break;
+                    term+="+"+name(s.mem.index);
+                    if (s.mem.scale!=1) term+="*"+std::to_string(s.mem.scale);
+                    used|=1u<<idx;
+                }
+                term+=display::hex_offset(s.mem.disp.value);
+            }
             used|=1u<<src;
         }
         used|=1u<<dst;

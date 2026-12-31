@@ -13,6 +13,10 @@ from test_native_transfer_paths import BASE, program
 from test_sys_class_views import elf_fixture
 
 
+CAST_ENTRY = 0x1100
+SEARCH_ENTRIES = {"single": 0x1250, "multiple": 0x12a0, "virtual": 0x1300}
+
+
 def rip(opcode, ip, target):
     prefix = bytes.fromhex(opcode)
     return prefix + struct.pack("<i", target - ip - len(prefix) - 4)
@@ -62,6 +66,219 @@ def msvc_runtime(*, provider=b"VCRUNTIME140.dll", partial=False, malformed_throw
     struct.pack_into("<4I", data, 0x650, 0, 0, 0, 0x2260)
     struct.pack_into("<2I", data, 0x660, 1, 0x2270)
     struct.pack_into("<7I", data, 0x670, 0, 0x21B0, 1 if malformed_throw else 0, 0xFFFFFFFF, 0, 8, 0)
+    return data
+
+
+class RttiBody:
+    """Small relocation builder for the synthetic Win64 RTTI helpers."""
+
+    def __init__(self, start):
+        self.start = start
+        self.code = bytearray()
+        self.labels = {}
+        self.links = []
+
+    def add(self, hex_bytes):
+        self.code += bytes.fromhex(hex_bytes)
+
+    def label(self, name):
+        self.labels[name] = self.start + len(self.code)
+
+    def near(self, opcode, target):
+        self.add(opcode)
+        self.links.append((len(self.code), target, 4))
+        self.code += b"\0" * 4
+
+    def short(self, opcode, label):
+        self.add(opcode)
+        self.links.append((len(self.code), label, 1))
+        self.code += b"\0"
+
+    def finish(self):
+        for offset, target, width in self.links:
+            if isinstance(target, str):
+                target = self.labels[target]
+            struct.pack_into("<i" if width == 4 else "<b", self.code, offset, target - self.start - offset - width)
+        return self.code
+
+
+def static_throw(body, record, stack_object):
+    body.near("48 8d 15", 0x22e0)
+    body.add(f"48 8d 4c 24 {stack_object:02x}")
+    body.near("e8", 0x1060)
+    body.near("48 8d 15", record)
+    body.add(f"48 8d 4c 24 {stack_object:02x}")
+    body.near("ff 15", 0x2340)
+
+
+def static_typeid_body(*, self_offset=20, cold_type=0x2290):
+    body = RttiBody(0x10c0)
+    body.add("40 53 48 83 ec 40 48 85 c9")
+    body.short("74", "null_object")
+    body.add("48 8b 01 48 8b 58 f8 48 8b cb 83 3b 00")
+    body.short("75", "relative_col")
+    body.add("48 8d 54 24 50")
+    body.near("ff 15", 0x2430)
+    body.add("48 8b c8 48 89 44 24 50")
+    body.short("eb", "type")
+    body.label("relative_col")
+    body.add(f"48 63 43 {self_offset:02x} 48 2b c8")
+    body.label("type")
+    body.add("48 63 43 0c 48 03 c1")
+    body.short("74", "missing_type")
+    body.add("48 83 c4 40 5b c3")
+    body.label("null_object")
+    static_throw(body, 0x2250, 32)
+    body.label("missing_type")
+    static_throw(body, cold_type, 32)
+    return body.finish()
+
+
+def static_typeid_image(*, provider=b"KERNEL32.dll", self_offset=20, cold_type=0x2290, extra_handler=False):
+    data = msvc_runtime()
+    caller = rip("e8", 0x1000, 0x10c0) + b"\xc3"
+    body = static_typeid_body(self_offset=self_offset, cold_type=cold_type)
+    struct.pack_into("<I", data, 0x98 + 240 + 8, 0x200)
+    data[0x200:0x220] = caller + b"\xcc" * (32 - len(caller))
+    data[0x260] = 0xC3  # A separate constructor in the test image.
+    data[0x2C0:0x2C0 + len(body)] = body
+    struct.pack_into("<II", data, 0x98 + 136, 0x20e0, 24)
+    struct.pack_into("<6I", data, 0x4e0, 0x1000, 0x1000 + len(caller), 0,
+                     0x10c0, 0x10c0 + len(body), 0x2400)
+    data[0x800:0x808] = bytes.fromhex("01 06 02 00 06 72 02 30")
+    if extra_handler:
+        data[0x800] = 9  # A separate exception record whose handler has no RTTI evidence.
+        struct.pack_into("<I", data, 0x808, 0x1060)
+    struct.pack_into("<II", data, 0x98 + 120, 0x2300, 60)
+    struct.pack_into("<5I", data, 0x714, 0x2410, 0, 0, 0x2450, 0x2430)
+    struct.pack_into("<2Q", data, 0x810, 0x2470, 0)
+    struct.pack_into("<2Q", data, 0x830, 0x2470, 0)
+    struct.pack_into("<32s", data, 0x850, provider)
+    struct.pack_into("<H24s", data, 0x870, 0, b"RtlPcToFileHeader")
+    struct.pack_into("<QQ32s", data, 0x580, BASE + 0x2020, 0, b".?AVbad_typeid@std@@")
+    struct.pack_into("<QQ32s", data, 0x5b0, BASE + 0x2020, 0, b".?AV__non_rtti_object@std@@")
+    struct.pack_into("<I", data, 0x674, 0x2180)
+    struct.pack_into("<4I", data, 0x690, 0, 0, 0, 0x22a0)
+    struct.pack_into("<2I", data, 0x6a0, 1, 0x22b0)
+    struct.pack_into("<7I", data, 0x6b0, 0, 0x21b0, 0, 0xFFFFFFFF, 0, 8, 0)
+    data[0x6e0:0x6eb] = b"RTTI error\0"
+    return data
+
+
+def static_cast_body(*, pmd=8):
+    body = RttiBody(CAST_ENTRY)
+    body.add("48 89 5c 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 ec 50")
+    body.add("4d 8b f9 4d 8b e0 4c 63 ea 48 8b f1 33 db 48 85 c9")
+    body.short("75", "nonnull")
+    body.add("33 c0")
+    body.label("restore")
+    body.add("4c 8d 5c 24 50 49 8b 5b 38 49 8b 73 40 49 8b e3 41 5f 41 5e 41 5d 41 5c 5f c3")
+    body.label("nonnull")
+    body.add("48 8b 01 48 8b 78 f8 8b 47 08 48 2b c8 f7 d8 1b c0 23 01 48 63 c8")
+    body.add("4c 8b f6 4c 2b f1 8b 47 04 4c 2b f0 39 1f")
+    body.short("75", "relative_col")
+    body.add("48 8d 94 24 80 00 00 00 48 8b cf")
+    body.near("ff 15", 0x2430)
+    body.add("4c 8b c8 48 89 84 24 80 00 00 00")
+    body.short("eb", "hierarchy")
+    body.label("relative_col")
+    body.add("48 63 47 14 4c 8b cf 4c 2b c8")
+    body.label("hierarchy")
+    body.add("48 63 47 10 42 8b 4c 08 04 f6 c1 01")
+    body.short("75", "multiple")
+    body.add("4d 8b c7 49 8b d4 48 8b cf")
+    body.near("e8", SEARCH_ENTRIES["single"])
+    body.short("eb", "result")
+    body.label("multiple")
+    body.add("49 2b f5 49 2b f6 4c 89 4c 24 28 4d 8b c4 48 8b d7 4c 89 7c 24 20 4c 8b ce")
+    body.add("f6 c1 02 49 8b ce")
+    body.short("75", "virtual")
+    body.near("e8", SEARCH_ENTRIES["multiple"])
+    body.short("eb", "result")
+    body.label("virtual")
+    body.near("e8", SEARCH_ENTRIES["virtual"])
+    body.label("result")
+    body.add("4c 8b c8 48 85 c0")
+    body.short("75", "found")
+    body.add("39 9c 24 a0 00 00 00")
+    body.short("75", "bad_cast")
+    body.add("33 c0")
+    body.near("e9", "restore")
+    body.label("found")
+    body.add("41 39 59 0c")
+    body.short("7c", "nonvirtual")
+    body.add("49 63 51 0c 49 63 49 10 49 8b 04 16 48 63 1c 01 48 03 da")
+    body.label("nonvirtual")
+    body.add(f"49 63 41 {pmd:02x} 49 03 c6 48 03 c3")
+    body.near("e9", "restore")
+    body.label("bad_cast")
+    static_throw(body, 0x2250, 48)
+    return body.finish()
+
+
+def cast_search_body(kind, *, opaque=False, indexed=True):
+    setup, record_base, add, first, second = {
+        "single": ("4c 8b f2 48 63 41 10 4a 63 5c 08 0c 42 8b 7c 08 08 49 03 d9",
+                   "49 03 d1", "49 03 c1", "49 3b c0", "49 3b c6"),
+        "multiple": ("4c 8b 54 24 30 4c 8b 74 24 28 4d 8b e8 "
+                     "48 63 42 10 4a 63 5c 10 0c 42 8b 7c 10 08 49 03 da",
+                     "49 03 d2", "49 03 c2", "49 3b c6", "49 3b c5"),
+        "virtual": ("48 8b 74 24 30 4c 8b 6c 24 28 49 8b c8 "
+                    "48 63 42 10 48 63 5c 30 0c 8b 7c 30 08 48 03 de",
+                    "48 03 d6", "48 03 c6", "49 3b c5", "48 3b c1"),
+    }[kind]
+    body = RttiBody(SEARCH_ENTRIES[kind])
+    if opaque:
+        body.add("ff d0 c3")
+        return body.finish()
+    body.add(setup)
+    body.add("45 33 db 85 ff")
+    body.short("74", "missing")
+    body.label("search")
+    body.add("4a 63 14 9b" if indexed else "48 63 13")
+    body.add(f"{record_base} 48 63 02 {add} {first}")
+    body.short("74", "found")
+    body.add(f"48 63 02 {add} {second}")
+    body.short("74", "found")
+    body.add("41 ff c3 44 39 df")
+    body.short("77", "search")
+    body.label("missing")
+    body.add("33 c0 c3")
+    body.label("found")
+    body.add("48 8b c2 c3")
+    return body.finish()
+
+
+def static_cast_image(*, pmd=8, opaque=False, partial=False, indexed=True):
+    data = static_typeid_image()
+    msvc_type(data, 0x2180, b".?AUBase@math@@")
+    msvc_type(data, 0x21b0, b".?AVShape@math@@")
+    msvc_type(data, 0x2500, b".?AVbad_cast@std@@")
+    struct.pack_into("<I", data, 0x674, 0x2500)
+    caller = RttiBody(0x1000)
+    caller.near("4c 8d 05", 0x2180)
+    caller.near("4c 8d 0d", 0x21b0)
+    if partial:
+        caller.add("41 b1 00")
+    caller.near("e8", CAST_ENTRY)
+    caller.add("c3")
+    entries = [(0x1000, caller.finish(), 0), (CAST_ENTRY, static_cast_body(pmd=pmd), 0x2490)]
+    for kind, start in SEARCH_ENTRIES.items():
+        code = cast_search_body(kind, opaque=opaque and kind == "virtual", indexed=indexed or kind != "virtual")
+        entries.append((start, code, 0x24e0))
+    assert all(start + len(code) <= following for (start, code, _), (following, _, _) in zip(entries, entries[1:]))
+    struct.pack_into("<I", data, 0x98 + 140, 12 * len(entries))
+    for n, (start, code, unwind) in enumerate(entries):
+        struct.pack_into("<III", data, 0x4e0 + 12*n, start, start + len(code), unwind)
+    data[0x890:0x8a8] = bytes.fromhex("01 17 0a 00 17 92 13 f0 11 e0 0f d0 0d c0 0b 70 0a 64 12 00 05 34 11 00")
+    data[0x8e0:0x8e4] = bytes.fromhex("01 00 00 00")
+    data[0x400:0x400] = bytes(0x200)
+    section = 0x98 + 240
+    struct.pack_into("<IIII", data, section + 8, 0x400, 0x1000, 0x400, 0x200)
+    struct.pack_into("<I", data, section + 40 + 20, 0x600)
+    for start, code, _ in entries:
+        pos = start - 0xe00
+        data[pos:pos+len(code)] = code
     return data
 
 
@@ -143,6 +360,23 @@ def run(exe, root):
                            (dict(malformed_throw=True), "MSVC throw")):
         text = query(msvc_runtime(**option), [primary])[0]
         assert marker not in text, text
+
+    static_typeid = "MSVC RTTI typeid requests the object's dynamic TypeDescriptor (static RTTI helper)"
+    for mode in ("full", "compact"):
+        calls, body = query(static_typeid_image(), [primary, "explain entry 20"], mode=mode)
+        assert static_typeid in calls and static_typeid in body, (calls, body)
+    for change in (dict(provider=b"lookalike.dll"), dict(self_offset=16), dict(cold_type=0x2250),
+                   dict(extra_handler=True)):
+        text = query(static_typeid_image(**change), [primary])[0]
+        assert "+0x10c0" in text and static_typeid not in text, (change, text)
+
+    static_cast = "MSVC dynamic_cast math::Base (.?AUBase@math@@ +0x2180) to math::Shape (.?AVShape@math@@ +0x21b0) (static RTTI helper)"
+    for mode in ("full", "compact"):
+        calls, body = query(static_cast_image(), [primary, "explain entry 20"], mode=mode)
+        assert static_cast+" [possible]" in calls and static_cast+" [possible]" in body, (calls, body)
+    for change in (dict(pmd=12), dict(opaque=True), dict(partial=True), dict(indexed=False)):
+        text = query(static_cast_image(**change), [primary])[0]
+        assert f"+0x{CAST_ENTRY:x}" in text and static_cast not in text, (change, text)
 
     elf = elf_fixture(relative=True, call=True)
     code = rip("48 8D 05", 0x1000, 0x3120) + bytes.fromhex("FF 50 08 C3")

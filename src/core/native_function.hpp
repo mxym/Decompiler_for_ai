@@ -529,6 +529,7 @@ struct BodyRow {
     bool compact : 1 = false;
     bool repeated_call : 1 = false;
     bool compact_label : 1 = false;
+    bool ordered_label : 1 = false;
     bool saved_input : 1 = false;
     std::uint8_t preview_input : 3 = 0;
     std::uint8_t late_preview : 3 = 0; // Decoration after projection and layout.

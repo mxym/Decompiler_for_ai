@@ -90,7 +90,7 @@ inline void help(std::string_view format,bool v2=false) {
     if (format=="json") return command_json(std::cout,false,nullptr,v2);
     std::cout<<"dfa " DFA_VERSION " | static decompiler for AI\n"
         "dfa FILE [QUERY] [OPTIONS]       Explain entry by default, or read the header\n"
-        "dfa FILE --session              One compact JSON v2 response per input line\n"
+        "dfa FILE --session              One JSON v2 response per line. =refs packs rows, =full separates rows\n"
         "dfa FILE|DIR --search TEXT [--region=REGION] [--json]\n"
         "\nQueries and options (session forms follow /)\n";
     for (const auto &entry:CommandRegistry::entries) {

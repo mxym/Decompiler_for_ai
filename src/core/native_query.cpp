@@ -1985,7 +1985,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
             if (!cache) {
                 // Coverage counters are stored alongside the edges. Invalidate
                 // older indexes even when a stronger proof keeps every target.
-                std::string purpose="refs-v77-";
+                std::string purpose="refs-v78-";
                 purpose+=image.is_elf() && image.symbols->has_go_section ? "elf-go-switch" :
                          image.is_elf() ? "elf-switch" :
                          image.coff && image.coff->has_go_section ? "pe-go-switch" :

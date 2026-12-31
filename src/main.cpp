@@ -16,7 +16,7 @@ struct Options {
     Mode mode = Mode::None, detail = Mode::Explain;
     std::string address, from;
     std::uint32_t limit = default_native_limit, skip = 0, budget_rows=0;
-    bool json = false, compact = false, header = false;
+    bool json = false, compact = false, header = false, refs = false;
     bool all_rows = false, overview = true, paths = false, modules = false, v2 = false;
     bool encoding_option=false;
     SourceMap source=SourceMap::Off;
@@ -117,9 +117,10 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
         case Action::Module: o.search.module=value; break;
         case Action::Project: o.project=path_from_utf8(value); break;
         case Action::Session:
-            if (assigned && value!="full") invalid();
+            if (assigned && value!="full" && value!="refs") invalid();
             mode(Mode::Session,"-");
-            o.compact=!assigned;
+            o.refs=value=="refs";
+            o.compact=!assigned || o.refs;
             break;
         case Action::From: o.from=value; break;
         case Action::Budget:
@@ -167,6 +168,7 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
     if (selector.size()!=o.address.size()) o.address=std::string(selector);
     if (o.address=="-") o.json=true;
     o.v2=o.json && json_version.value_or(true);
+    if (o.refs && !o.v2) throw std::invalid_argument("--session=refs requires JSON v2");
     if (o.modules && (o.paths || !o.search.module.empty()))
         throw std::invalid_argument("--header=modules cannot be combined with --module or --header=paths");
     if (o.header && o.mode!=Mode::None)
@@ -332,7 +334,7 @@ int run(Options o) {
         if (stream) {
             const StreamOptions settings{o.mode,o.limit,o.skip,o.from,
                                          o.compact,o.overview,o.v2,o.all_rows,o.detail,o.source,path,
-                                         o.search.big_only,o.search.little_only,o.budget_rows};
+                                         o.search.big_only,o.search.little_only,o.budget_rows,o.refs};
             return read_native_addresses(lookup,settings);
         }
         NativeRequest request{o.mode,o.address,o.limit,o.skip,o.from,!o.json,o.overview};

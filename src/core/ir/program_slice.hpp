@@ -3,6 +3,8 @@
 
 namespace dfa::native {
 struct ExceptionCache;
+struct FunctionOp;
+std::string slice_assignment(const Image &,std::uint32_t,const FunctionOp &);
 namespace ir {
 // A single request uses at most one 4K-instruction body. Allow 64
 // visits per instruction for independent bits, phi arms and control

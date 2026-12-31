@@ -1,4 +1,5 @@
 #include "catalog_discovery.hpp"
+#include "container_summary.hpp"
 #include "../native_function.hpp"
 
 namespace dfa::native::discovery {
@@ -74,6 +75,10 @@ NativeAnswer context_page(const Image &image,FlowSession &flow,const NativeReque
     };
     // Apply the external page after grouping. Each source has already
     // consumed its independent quota, including for resume requests.
+    auto declarations=container_summary(image,root,request.mode==NativeMode::Decompile);
+    if (!declarations.empty()) result.scope+="; declared container types";
+    for (auto &item:declarations)
+        result.lines.push_back(std::move(item));
     for (auto &field:fields) emit(field,evidence(field));
     for (auto &call:calls) emit(call,"call site ");
     for (auto &row:data.rows) result.lines.push_back(std::move(row));

@@ -120,7 +120,7 @@ struct CommandRegistry {
         {A::Query,"switches","ADDR","List switch sites, optionally in one function",M::Switches,C::Optional|C::Site},
         {A::Search,"search","TEXT","Find literal strings, repeat --search for several terms",M::Search},
         {A::Region,"region","REGION","Limit --search to a section or a HEX..HEX file range"},
-        {A::Session,"session","full","One JSON reply per line, compact by default. Use full for separate rows",M::Session,C::Optional},
+        {A::Session,"session","full|refs","One JSON reply per line. full separates rows, refs packs JSON v2 rows (tools/expand_session.py)",M::Session,C::Optional},
         {A::Next,"next","","Continue the current page, including search results"},
         {A::Wait,"wait","","Read the pending xref result"},
         {A::Cancel,"cancel","","Cancel a pending xref and discard its result"},

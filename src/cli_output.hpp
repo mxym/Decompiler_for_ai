@@ -1,5 +1,6 @@
 #pragma once
 #include "cli_protocol.hpp"
+#include "cli_row_refs.hpp"
 #include <unordered_set>
 
 namespace dfa::cli {
@@ -97,10 +98,11 @@ struct JsonFormat {
     std::string_view location{};
     std::size_t line=0;
     std::string_view path{},stage="native";
+    bool pack_rows=false;
 };
 
 inline void write_native_lines(std::span<const NativeLine> lines,bool json,bool address=false,bool comma=false,
-                               std::span<const NativeSourceMap> sources={},JsonFormat format={}) {
+                               std::span<const NativeSourceMap> sources={},JsonFormat format={},RowRefs *packed=nullptr) {
     if (lines.empty()) return;
     constexpr std::size_t chunk=64u<<10;
     std::string buffer;
@@ -110,7 +112,11 @@ inline void write_native_lines(std::span<const NativeLine> lines,bool json,bool 
         buffer.append(digits,std::to_chars(digits,digits+sizeof(digits),rva,base).ptr);
     };
     for (const auto &line:lines) {
-        if (json) {
+        if (packed) {
+            if (comma) buffer+=',';
+            comma=true;
+            packed->append(buffer,line);
+        } else if (json) {
             if (comma) buffer+=',';
             comma=true;
             if (format.v2) buffer+="{\"at\":\"0x";
@@ -202,14 +208,22 @@ inline void write_native_json(const NativeAnswer &answer,NativeMode mode,std::ui
         else std::cout<<"{\"error\":\""<<cli_json_escape(answer.error)<<'"'<<end;
         return;
     }
+    // Each page is its own dictionary. Keep source maps, selected
+    // calls, batch members, searches and errors in the ordinary schema.
+    const bool pack=format.pack_rows && v2 && format.compact && !batch && !bytes && !search &&
+                    !answer.selected_call && answer.sources.empty() && format.source==SourceMap::Off;
+    format.pack_rows=pack;
+    const bool view=pack && !refs && !answer.src_truncated && !answer.partial_search &&
+                    !answer.partial_xref && !coverage_gaps(answer.scope,[](auto){});
     std::cout<<'{';
     if (v2) {
-        std::cout<<v2_version<<',';
+        if (!pack) std::cout<<v2_version<<',';
         if (format.handles.first)
             std::cout<<"\"first_handle\":\""<<format.handles.prefix<<format.handles.first<<"\",";
     }
     if (v2 && !answer.entry_hint.empty())
         std::cout<<"\"entry_hint\":\""<<cli_json_escape(answer.entry_hint)<<"\",";
+    const auto next=std::uint64_t(answer.selected_page_skip.value_or(skip))+answer.rows_consumed(limit);
     bool limited=answer.limited;
     bool partial_member=false;
     if (batch) {
@@ -240,9 +254,17 @@ inline void write_native_json(const NativeAnswer &answer,NativeMode mode,std::ui
     } else if (search) {
         write_hits(answer,format);
     } else {
-        std::cout<<"\"lines\":[";
-        write_native_lines(answer.lines,true,format.mixed && !format.compact && site_rows(mode),false,answer.sources,format);
-        std::cout<<"],\"limited\":"<<(answer.limited ? "true" : "false");
+        std::optional<RowRefs> page;
+        if (pack) {
+            page.emplace().collect(answer.lines);
+            page->dictionary(std::cout);
+        }
+        std::cout<<(view ? "\"view2\":[" : pack ? "\"rows2\":[" : "\"lines\":[");
+        write_native_lines(answer.lines,true,format.mixed && !format.compact && site_rows(mode),false,
+                           answer.sources,format,page ? &*page : nullptr);
+        std::cout<<']';
+        const bool implicit_skip=answer.next_address.empty() && !answer.next_rva && next<=UINT32_MAX;
+        if (!pack || (answer.limited && !implicit_skip)) std::cout<<",\"limited\":"<<(answer.limited ? "true" : "false");
         if (answer.outline_rows) std::cout<<",\"outline_rows\":"<<answer.outline_rows;
         if (answer.selected_call) {
             std::cout<<",\"call\":";
@@ -252,21 +274,22 @@ inline void write_native_json(const NativeAnswer &answer,NativeMode mode,std::ui
         if (!v2 && refs)
             std::cout<<",\"coverage\":\""<<(answer.partial_xref ? "partial" : "reachable_only")<<'"';
     }
-    const auto next=std::uint64_t(answer.selected_page_skip.value_or(skip))+answer.rows_consumed(limit);
     if (v2) {
-        v2_coverage(std::cout,refs ? "reachable_only" : search ? "searched" : "view",answer.scope,
+        if (!view) v2_coverage(std::cout,refs ? "reachable_only" : search ? "searched" : "view",answer.scope,
                     {answer.src_truncated ? "source map truncated" : "",
                      answer.partial_search ? "incomplete image" : "",
                      partial_member ? "incomplete function in batch" : ""},
                     answer.partial_xref ? "incomplete reference coverage" : "");
-        std::cout<<",\"next\":";
+        const bool has_next=!answer.next_address.empty() || answer.next_rva ||
+                            (limited && (search || next<=UINT32_MAX));
+        if (!pack || has_next) std::cout<<",\"next\":";
         if (!answer.next_address.empty())
             std::cout<<"{\"at\":\""<<cli_json_escape(answer.next_address)<<"\"}";
         else if (answer.next_rva)
             std::cout<<"{\"at\":\""<<hex_address(*answer.next_rva)<<"\"}";
         else if (search && limited) std::cout<<"{\"command\":\"next\"}";
         else if (limited && next<=UINT32_MAX) std::cout<<"{\"skip\":"<<next<<'}';
-        else std::cout<<"null";
+        else if (!pack) std::cout<<"null";
     } else if (!answer.next_address.empty()) {
         std::cout<<",\"next_address\":\""<<cli_json_escape(answer.next_address)<<'"';
     } else if (answer.next_rva) {
@@ -278,7 +301,7 @@ inline void write_native_json(const NativeAnswer &answer,NativeMode mode,std::ui
     if (answer.resume_rva) std::cout<<",\"resume_from\":\""<<hex_address(*answer.resume_rva)<<'"';
     if (v2 && answer.resume_rva && has_sources(mode))
         std::cout<<",\"resume_with\":\"--from="<<hex_address(*answer.resume_rva)<<'"';
-    if (!batch && !bytes && !search) {
+    if (!batch && !bytes && !search && (!pack || !answer.scope.empty())) {
         // Never add a token for the one-word assembly scope. V2 answers
         // are independently decodable even across asynchronous responses.
         if (prev && !v2 && answer.scope.size()>8 && answer.scope==*prev)

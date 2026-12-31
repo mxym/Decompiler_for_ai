@@ -67,6 +67,28 @@ public:
         // least significant bit. bit_offset is relative to this byte.
         unsigned bit_offset=0,bit_size=0;
     };
+    enum class RecordLanguage : std::uint8_t { Cpp,Rust };
+    enum class RecordBinding : std::uint8_t { Parameter,Local,Result };
+    enum class RecordReference : std::uint8_t { Value,Pointer,Reference };
+    enum class RecordSource : std::uint8_t { Dwarf,Pdb };
+    struct RecordLayout {
+        std::string name,variable;
+        std::uint32_t bytes;
+        RecordLanguage language;
+        RecordBinding binding;
+        RecordReference reference;
+        RecordSource source;
+        std::vector<Member> members;
+    };
+    struct RecordLayoutLimits {
+        // Per selected declaration. The DWARF type reader separately charges
+        // every index step and type expansion against its existing work bound.
+        static constexpr unsigned objects=16,declarations=64,fields=64,name_bytes=512;
+    };
+    // The filter sees the leaf spelling before reading the record layout.
+    // Results carry the full identity and never describe physical ABI inputs.
+    using RecordFilter=bool (*)(RecordLanguage,std::string_view);
+    std::vector<RecordLayout> record_layouts(const Image &,std::uint32_t entry,RecordFilter);
     // A local and a zero-based parameter occupy the same physical register
     // throughout [begin,end). Only a fully covered instruction can use it.
     struct Alias {

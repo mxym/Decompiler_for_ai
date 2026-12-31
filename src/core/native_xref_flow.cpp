@@ -1626,10 +1626,10 @@ bool TransferPaths::stores(const Image &image,FilePointers &slots,std::uint32_t 
 // Follow only full pointer copies and constant offsets. An unrecognized
 // instruction ends the prefix, leaving any unproven registers unknown.
 std::array<std::int64_t,16> TransferPaths::stack_inputs(const Image &image,std::uint32_t ip,
-                                                       TransferTargets &out,unsigned *work,bool *escaped) const {
+                                                       TransferTargets &out,unsigned *work,bool *escaped,int anchor) const {
     constexpr int memory=16;
     struct Copy { int dst,src; std::int64_t offset; unsigned bytes=0; };
-    std::array<Copy,16> copies;
+    std::array<Copy,TransferBudget::frame_copy_instructions> copies;
     unsigned size=0;
     for (unsigned n=0;n<copies.size();++n) {
         if (work) {
@@ -1656,7 +1656,7 @@ std::array<std::int64_t,16> TransferPaths::stack_inputs(const Image &image,std::
             if (!intel_decoder().read_data(image.at(ip,true),full.ins,full.op) || full.ins.length!=ins.length) break;
             const MicroOp op{&full.ins,{full.op,full.ins.operand_count}};
             const auto regs=op.gprs();
-            if (regs.written&(1u<<4)) break;
+            if (regs.written&((1u<<4)|(1u<<anchor))) break;
             copies[size++]={-1,int(regs.read),regs.written,unsigned(op.memory().writes)};
             continue;
         }
@@ -1672,7 +1672,7 @@ std::array<std::int64_t,16> TransferPaths::stack_inputs(const Image &image,std::
         }
         if (v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
         const auto dst=gpr(v[0].reg.value);
-        if (dst==4) break;
+        if (dst==4 || dst==anchor) break;
         if (dst<0) continue;
         Copy op{dst,-1,0};
         if (v[0].size==64) {
@@ -1689,7 +1689,7 @@ std::array<std::int64_t,16> TransferPaths::stack_inputs(const Image &image,std::
     }
     std::array<std::int64_t,16> offsets;
     offsets.fill(INT64_MIN);
-    offsets[4]=0;
+    offsets[anchor]=0;
     std::optional<PointerSpills<std::optional<std::int64_t>>> spills;
     while (size) {
         const auto [dst,src,delta,width]=copies[--size];
@@ -2712,6 +2712,33 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
         else out.complete=false;
     };
     unsigned suffix=budget,global_queries=0,object_queries=0,guards=32;
+    unsigned frame_alias_work=TransferBudget::frame_alias_instructions;
+    auto frame_displacement=[&](std::uint32_t ip,int tracked,const ZydisDecodedInstruction &ins,
+                                const ZydisDecodedOperand &write)->std::optional<std::int64_t> {
+        if (ins.address_width!=64 || write.mem.index!=ZYDIS_REGISTER_NONE || write.mem.segment==ZYDIS_REGISTER_FS ||
+            write.mem.segment==ZYDIS_REGISTER_GS || !write.size || (write.size&7) ||
+            write.mem.type!=ZYDIS_MEMOP_TYPE_MEM || ins.meta.category==ZYDIS_CATEGORY_POP ||
+            ins.meta.category==ZYDIS_CATEGORY_PUSH) return {};
+        const auto base=gpr(write.mem.base);
+        if (base<0) return {};
+        if (base==tracked) return write.mem.disp.value;
+        if (!frame_alias_work) return {};
+        constexpr int stack_pointer=4,frame_pointer=5;
+        const auto anchors=base==frame_pointer || tracked==frame_pointer ?
+            std::array{frame_pointer,stack_pointer} : std::array{stack_pointer,frame_pointer};
+        for (const auto anchor:anchors) {
+            if (!frame_alias_work) break;
+            TransferTargets trace;
+            const auto offsets=stack_inputs(image,ip,trace,&frame_alias_work,nullptr,anchor);
+            out.first_page=std::min(out.first_page,trace.first_page);
+            out.last_page=std::max(out.last_page,trace.last_page);
+            // An incomplete scan can still safely relate registers defined
+            // within the scanned suffix. Unknown offsets prove no alias fact.
+            if (offsets[base]!=INT64_MIN && offsets[tracked]!=INT64_MIN)
+                return offsets[base]-offsets[tracked]+write.mem.disp.value;
+        }
+        return {};
+    };
     bool unique=true;
     unsigned next_proof=0;
     while (const auto *point=queue.next()) {
@@ -2889,14 +2916,13 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                     const auto &v=ops[i];
                     if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
                     if (gpr(v.mem.base)==wanted.reg) exact_offsets=true;
-                    if (!wanted.low && ins.address_width==64 && v.mem.index==ZYDIS_REGISTER_NONE &&
-                        v.mem.segment!=ZYDIS_REGISTER_FS && v.mem.segment!=ZYDIS_REGISTER_GS &&
-                        gpr(v.mem.base)==wanted.reg && v.size && !(v.size&7) &&
-                        (v.mem.disp.value>=path.delta+8 || v.mem.disp.value+v.size/8<=path.delta)) continue;
-                    if (!i && !wanted.low && !path.abi && ins.address_width==64 &&
-                        v.mem.index==ZYDIS_REGISTER_NONE && gpr(v.mem.base)==wanted.reg &&
-                        v.mem.segment!=ZYDIS_REGISTER_FS && v.mem.segment!=ZYDIS_REGISTER_GS) {
-                        if (auto lane=packed_store(ins,ops,path.delta-v.mem.disp.value)) {
+                    const auto displacement=!wanted.low && wanted.reg<16 &&
+                        (!path.abi || gpr(v.mem.base)==wanted.reg) ?
+                        frame_displacement(ip,wanted.reg,ins,v) : std::nullopt;
+                    if (displacement) exact_offsets=true;
+                    if (displacement && (*displacement>=path.delta+8 || *displacement+v.size/8<=path.delta)) continue;
+                    if (!i && displacement && !path.abi) {
+                        if (auto lane=packed_store(ins,ops,path.delta-*displacement)) {
                             path.delta=path.after[--path.depth];
                             path.after[path.depth]=0;
                             path.store_barrier=true;
@@ -2904,9 +2930,8 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                             return;
                         }
                     }
-                    if (!i && !wanted.low && !path.abi && m==ZYDIS_MNEMONIC_MOV &&
-                        indexed_pointer(ins,v) && v.mem.index==ZYDIS_REGISTER_NONE &&
-                        gpr(v.mem.base)==wanted.reg && v.mem.disp.value==path.delta &&
+                    if (!i && displacement && !path.abi && *displacement==path.delta && m==ZYDIS_MNEMONIC_MOV &&
+                        indexed_pointer(ins,v) && !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
                         ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr(ops[1].reg.value)>=0) {
                         path.delta=path.after[--path.depth];
                         path.after[path.depth]=0;
@@ -3137,8 +3162,14 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                 if (wanted.reg==5 && !wanted.low && (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_LEA) &&
                     ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value==ZYDIS_REGISTER_RBP) {
                     const auto &src=ops[1];
-                    if ((src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_RSP) ||
-                        !path.load(wanted.offset)) {out.complete=false;return;}
+                    if ((m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                         src.reg.value==ZYDIS_REGISTER_RSP) ||
+                        (m==ZYDIS_MNEMONIC_LEA && ins.address_width==64 && src.mem.base==ZYDIS_REGISTER_RSP &&
+                         src.mem.index==ZYDIS_REGISTER_NONE)) {
+                        push(ip,{4,true,false,wanted.offset+(m==ZYDIS_MNEMONIC_LEA ? src.mem.disp.value : 0)});
+                        return;
+                    }
+                    if (!path.load(wanted.offset)) {out.complete=false;return;}
                     path.store_barrier=true;
                     if (m==ZYDIS_MNEMONIC_MOV) source(src,false);
                     else if (const auto slot=static_address(image,ip,ins,src)) accept(slot,false);
@@ -3162,11 +3193,13 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                     if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
                     if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr(v.reg.value)==wanted.reg) {out.complete=false;return;}
                     if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM) continue;
-                    if (!frame_slot(v,ins.address_width) || gpr(v.mem.base)!=wanted.reg) {
+                    const auto displacement=frame_slot(v,ins.address_width) && gpr(v.mem.base)==wanted.reg ?
+                        std::optional{v.mem.disp.value} : !path.abi ? frame_displacement(ip,wanted.reg,ins,v) : std::nullopt;
+                    if (!displacement) {
                         if (static_address(image,ip,ins,v)) continue;
                         out.complete=false; return;
                     }
-                    const auto offset=v.mem.disp.value;
+                    const auto offset=*displacement;
                     const auto width=wanted.low ? 4 : 8;
                     if (offset>=wanted.offset+width || offset+v.size/8<=wanted.offset) continue;
                     if (!i && offset==wanted.offset && m==ZYDIS_MNEMONIC_MOV && v.size>=width*8) {

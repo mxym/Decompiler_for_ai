@@ -1429,6 +1429,16 @@ struct PdbTypes::State {
     Layouts layouts;
     std::mutex mutex;
     State(const Path &path,const Identity &id):msf(path,id),modules(msf,id.age),types(msf) {}
+
+    std::optional<Procedure> procedure(const Image &image,U32 entry,DebugTypes::EntryEvidence *evidence=nullptr) {
+        for (unsigned i=0;i<image.pe.sections.size();++i) {
+            const auto &s=image.pe.sections[i];
+            const auto extent=s.vsize ? std::min(s.vsize,s.raw_size) : s.raw_size;
+            if ((s.characteristics&0x20000000) && entry>=s.rva && entry-s.rva<extent)
+                return modules.find(msf,i+1,entry-s.rva,evidence);
+        }
+        return {};
+    }
 };
 
 // Only the matching PDB can reach this reader. Keep the labels apart
@@ -1622,6 +1632,81 @@ PdbTypes::PdbTypes(const Image &image,const std::filesystem::path &input) {
     }
 }
 PdbTypes::~PdbTypes()=default;
+
+std::vector<DebugTypes::RecordLayout> PdbTypes::record_layouts(const Image &image,U32 entry,DebugTypes::RecordFilter filter) {
+    using Language=DebugTypes::RecordLanguage;
+    using Binding=DebugTypes::RecordBinding;
+    using Reference=DebugTypes::RecordReference;
+    using Limits=DebugTypes::RecordLayoutLimits;
+    std::vector<DebugTypes::RecordLayout> records;
+    if (!state || !filter || image.at(entry,true).empty()) return records;
+    try {
+        const auto proc=state->procedure(image,entry);
+        if (!proc || proc->assembler || !proc->c_arrays || proc->size>image.at(entry,true).size()) return records;
+        const auto range=image.function_range(entry);
+        if (range && (range->first!=entry || proc->size>range->second-entry)) return records;
+        std::lock_guard lock(state->mutex);
+        const auto signature=state->types.record(proc->type);
+        const auto kind=word(signature,2);
+        if (kind!=MemberFunction && kind!=ProcedureType) return records;
+        const bool member=kind==MemberFunction;
+        const unsigned cc=member ? 16 : 8;
+        check(signature.size()>=(member ? 28u : 16u));
+        const auto count=word(signature,cc+2);
+        const auto args=state->types.record(dword(signature,cc+4));
+        check(count<=Limits::declarations && word(args,2)==Arguments && dword(args,4)==count);
+        const auto self=member ? dword(signature,12) : 0;
+        std::vector<U32> ids;
+        if (self) ids.push_back(self);
+        for (unsigned i=0;i<count;++i) ids.push_back(dword(args,8+4*i));
+
+        const auto project=[&](U32 id,View variable,Binding binding) {
+            if (records.size()>=Limits::objects) return;
+            try {
+                auto reference=Reference::Value;
+                for (unsigned depth=0;id>=0x1000 && depth<24;++depth) {
+                    const auto item=state->types.record(id);
+                    const auto item_kind=word(item,2);
+                    if (item_kind==Modifier || item_kind==Alias) {
+                        id=dword(item,4);
+                        continue;
+                    }
+                    if (item_kind==Pointer) {
+                        const auto attrs=dword(item,8);
+                        check(reference==Reference::Value && ((attrs>>13)&63)==8);
+                        if ((attrs&255)==0x0c) reference=Reference::Pointer;
+                        else if ((attrs&255)==0x2c) reference=Reference::Reference;
+                        else return;
+                        id=dword(item,4);
+                        continue;
+                    }
+                    if (item_kind!=Class && item_kind!=Structure) return;
+                    const auto tag_name=tag(item).name;
+                    if (tag_name.size()>=Limits::name_bytes || !filter(Language::Cpp,tag_name) ||
+                        !std::ranges::all_of(tag_name,[](unsigned char c){return c>=32 && c<127;})) return;
+                    const auto &layout=state->layouts.get(state->types,id);
+                    if (layout.name!=tag_name || !layout.complete_list || !layout.vtables.empty() ||
+                        layout.fields.empty() || layout.fields.size()>Limits::fields) return;
+                    DebugTypes::RecordLayout record{layout.name,std::string(variable),layout.size,Language::Cpp,binding,
+                                                    reference,DebugTypes::RecordSource::Pdb,{}};
+                    for (const auto &field:layout.fields) {
+                        if (!field.type.size || field.type.bit_count) return;
+                        record.members.push_back({layout.name,field.offset,{field.type.name,field.name,field.type.enumeration},
+                                                  layout.size,field.type.array_count,field.union_list});
+                    }
+                    records.push_back(std::move(record));
+                    return;
+                }
+            } catch (const InvalidPdb &) {}
+        };
+        project(dword(signature,4),{},Binding::Result);
+        const auto names=proc->parameters(ids,member);
+        if (names.size()==ids.size())
+            for (std::size_t i=0;i<ids.size();++i) project(ids[i],names[i],Binding::Parameter);
+    } catch (const InvalidPdb &) {}
+    return records;
+}
+
 std::string PdbTypes::alternatives(std::uint32_t list,unsigned bytes,unsigned within,unsigned bits) const {
     if (!state || !bits || bits%8 || bits>64 || within>=bytes || bits/8>bytes-within) return {};
     try {
@@ -1643,11 +1728,8 @@ std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uin
     if (evidence) *evidence=state ? DebugTypes::EntryEvidence::Uncertain : DebugTypes::EntryEvidence::Unavailable;
     if (!state || image.at(entry,true).empty()) return {};
     try {
-        for (unsigned i=0;i<image.pe.sections.size();++i) {
-            const auto &s=image.pe.sections[i];
-            const auto extent=s.vsize ? std::min(s.vsize,s.raw_size) : s.raw_size;
-            if (!(s.characteristics&0x20000000) || entry<s.rva || entry-s.rva>=extent) continue;
-            const auto proc=state->modules.find(state->msf,i+1,entry-s.rva,evidence);
+        if (auto selected=state->procedure(image,entry,evidence)) {
+            const auto &proc=*selected;
             std::lock_guard lock(state->mutex);
             Reader reader{state->types,state->layouts};
             try {
@@ -1657,7 +1739,7 @@ std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uin
                 if (locals) {
                     const auto range=image.function_range(entry);
                     if (range && range->first==entry && range->second-entry==proc.size) {
-                        try { *locals=read_locals(state->types,state->layouts,proc,fn,i+1,entry-s.rva); }
+                        try { *locals=read_locals(state->types,state->layouts,proc,fn,proc.section,proc.section_offset); }
                         catch (const InvalidPdb &) {} // locals cannot invalidate a confirmed signature
                     }
                 }
@@ -1671,7 +1753,7 @@ std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uin
                         // A plain C name must agree in the export table,
                         // PROC32 and the unique S_PUB32 at this exact offset.
                         const auto result=reader.result_hint();
-                        if (result.floating_bits() && state->modules.matches_public(state->msf,i+1,entry-s.rva,raw))
+                        if (result.floating_bits() && state->modules.matches_public(state->msf,proc.section,proc.section_offset,raw))
                             *hint=result;
                     }
                 }

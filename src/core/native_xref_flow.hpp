@@ -69,6 +69,13 @@ struct PointerSource {
     static PointerSource global(std::uint32_t slot) { return {-1,false,false,slot}; }
     bool operator==(const PointerSource &) const = default;
 };
+struct TransferBudget {
+    // Decoded predecessors in one local register-to-frame projection.
+    static constexpr unsigned frame_copy_instructions=16;
+    // Total predecessor decodes for alias checks per transfer. An
+    // exhausted check leaves the intervening write as a possible alias.
+    static constexpr unsigned frame_alias_instructions=6*frame_copy_instructions;
+};
 // Extra evidence is local to a displayed transfer. Never publish a candidate
 // based on an object type or a mutable initializer as an unconditional edge.
 struct DispatchInput {
@@ -175,7 +182,7 @@ private:
     template<class Edge>
     bool paths_to(const Image &image,std::uint32_t ip,TransferTargets &out,unsigned &fuel,Edge &&visit) const;
     std::array<std::int64_t,16> stack_inputs(const Image &image,std::uint32_t ip,TransferTargets &out,
-                                             unsigned *work=nullptr,bool *escaped=nullptr) const;
+                                             unsigned *work=nullptr,bool *escaped=nullptr,int anchor=4) const;
     bool same_receiver(const Image &image,std::uint32_t ip,ZydisRegister saved,TransferTargets &out) const;
     bool stores(const Image &image,FilePointers &slots,std::uint32_t slot,std::uint32_t ip,std::uint32_t flags,
                 TransferTargets &out,std::vector<StoreDefinition> &definitions) const;

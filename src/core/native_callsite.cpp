@@ -5900,6 +5900,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         !code.resume_rva && !code.switch_limited && code.breakpoints!=FunctionCode::Breakpoints::Rejoined;
     unsigned wanted=15,wide=0,observed=0,lanes=0,doubles=0,copies=0;
     const FunctionCode::KnownCall *stack_scalars=nullptr,*arguments=nullptr;
+    unsigned frame_literals=0;
     bool stack=true;
     if (const auto found=code.known_calls.find(call);found!=code.known_calls.end()) {
         const auto &site=found->second;
@@ -5908,6 +5909,9 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         if (!recursive && (site.incomplete || ((!code.partial.empty() || listing) && !site.sequence_setup)))
             observed=site.inputs&~site.vectors&15u;
         if (site.literals) {
+            // A positional stack literal can hide its LEA outside a one-row
+            // query. Replay the same local address proof for its witness.
+            if (local_inputs) frame_literals=wide&site.literals->stack_addresses;
             wide&=~site.literals->mask;
             observed&=~site.literals->mask;
         }
@@ -5940,13 +5944,13 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             }
         }
     }
-    if (!wide && !wanted && !observed && !stack && !lanes && !stack_scalars && !copies) return {};
+    if (!wide && !wanted && !observed && !stack && !lanes && !stack_scalars && !copies && !frame_literals) return {};
     CallWrites writes;
     writes.requested_copies=copies|(local_inputs ? wanted : 0);
     // Cleanup calls have their own incoming state. Check only physical
     // GPR writes since the last possible entry, with no inherited frame.
     writes.landing=landing;
-    writes.addresses=landing ? 0 : wide|wanted;
+    writes.addresses=landing ? 0 : wide|wanted|frame_literals;
     writes.verified_local=!code.partial.empty();
     // Stacked stores can have been compacted into text, or a group of
     // writes. Their instruction addresses survive in the decoded code.
@@ -5960,6 +5964,11 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // like the stores above. Never turn these into positional arguments.
     if (!landing) writes.vectors=wanted|lanes;
     const auto literals=nearby_call_literals(image,code,at,slots(image),wanted|observed,&writes);
+    for (auto bits=frame_literals&15u;bits;bits&=bits-1) {
+        const auto i=std::countr_zero(bits);
+        if (writes.assigned[i] && writes.frame[i] && writes.frame[i]==code.known_calls.at(call).literals->values[i])
+            focus.constant_sources.push_back(writes.assigned[i]);
+    }
     // Most calls need no frame pass. If a store through RBP may
     // alias a stack preparation, retry only the stack walk with a
     // coordinate proved on every path into this call. Never share
@@ -6022,7 +6031,8 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         const auto pc=writes.assigned[i];
         if (!pc || (pc>=row_start && pc<=call) || writes.frame[i] || (focus.image_addresses&(1u<<i))) continue;
         const auto &op=code.ops.find(pc)->second;
-        if (op.object_inputs[1] || !snapshot_covers(op.ops[0].size,physical_width(*arguments,i)) ||
+        if ((op.object_inputs[1] && (image.legacy_text || op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+            op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV)) || !snapshot_covers(op.ops[0].size,physical_width(*arguments,i)) ||
             !image.loader_unchanged(pc,op.ins.length)) continue;
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && op.ops[0].size==64 &&
             op.ops[1].mem.base==op.ops[0].reg.value &&

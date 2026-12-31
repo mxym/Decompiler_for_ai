@@ -47,9 +47,15 @@ def check(exe, root):
     answer = view(diamond)
     back = rows(diamond, answer)
     assert list(back) == [0, 2, 4, 8, 11, 14], back
-    assert "guard" in back[2] and "fall" in back[4] and "taken" in back[8]
-    assert all("possible RAX" in t for t in back.values()) and not answer["coverage"]["unresolved"]
-    assert "via" not in back[11] and "via" not in back[14]
+    verbose = view(diamond, "return", "back", "--detail=full")
+    expanded = rows(diamond, verbose)
+    assert "guard" in expanded[2] and "fall" in expanded[4] and "taken" in expanded[8]
+    assert all("possible RAX" in t for t in expanded.values()) and not answer["coverage"]["unresolved"]
+    assert "via" not in expanded[11] and "via" not in expanded[14]
+    assert list(back) == list(expanded) and answer["coverage"] == verbose["coverage"]
+    assert f"[@{diamond+2:x}:F]" in back[4] and f"[@{diamond+2:x}:T]" in back[8]
+    assert all("[?ret=rax]" in t for t in back.values())
+    assert "flags=test(" in back[0] and sum(map(len, back.values())) < sum(map(len, expanded.values()))
     assert "undefined flag" in str(view(undef, "arg1", "forward")["coverage"])
     assert "undefined flag" not in str(view(killed, "arg1", "forward")["coverage"])
     assert "guard display limit" not in str(view(eight)["coverage"])
@@ -71,11 +77,12 @@ def check(exe, root):
         assert "boundary" in str(result["lines"]), result
     assert list(rows(call, view(call+2, "call", "forward"))) == [2, 4, 7]
     q = view(call+2, "call")
-    assert q["coverage"]["unresolved"] and "possible ABI" in str(q["lines"])
+    assert q["coverage"]["unresolved"] and "?ABI:gpr" in str(q["lines"])
+    assert "possible ABI" in str(view(call+2, "call", "back", "--detail=full")["lines"])
     assert {0, 2, 4, 6, 8} == set(rows(loop, view(loop)))
     taken = rows(diamond, view(diamond, "arg1", "forward"))
     assert {0, 2, 4, 8, 11, 14} == set(taken), taken
-    assert "via" in taken[8] and "via" not in taken[11]
+    assert "[@" in taken[8] and "[@" not in taken[11]
     named = view(diamond, "var:flag", "forward", "--project="+str(project))
     assert set(rows(diamond, named)) == set(taken) and "flag in rcx" in str(named["lines"])
     assert list(rows(diamond, view(diamond, "arg2", "forward"))) == [0, 2, 4, 11, 14]

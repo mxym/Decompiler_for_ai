@@ -37,10 +37,12 @@ bool plain(const FunctionCode &code,std::uint32_t ip,const FunctionOp &op) {
         (reg(op.ops[1]) || op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE);
 }
 
+}
+
 // A single use is insufficient. The whole physical register must be
 // replaced without an intervening observable use, even of a narrower alias.
 // Only total, non-faulting integer operations can separate the use and kill.
-bool replaced(const Image &image,const FunctionCode &code,std::uint32_t ip,unsigned temp) {
+bool replaced_before_read(const Image &image,const FunctionCode &code,std::uint32_t ip,unsigned temp) {
     auto it=code.ops.find(ip);
     for (unsigned n=0;n<replacement_window && it!=code.ops.end() && it->first==ip;++n,++it) {
         const auto &op=it->second;
@@ -55,6 +57,7 @@ bool replaced(const Image &image,const FunctionCode &code,std::uint32_t ip,unsig
     return false;
 }
 
+namespace {
 bool eligible(const FunctionCode &code,const BodyRow &row) {
     return row.kind==Kind::Statement && row.op && row.count==1 &&
         !row.compact_exit() && row.region==RegionForm::None && !row.result_bits &&
@@ -83,7 +86,7 @@ std::string substitute(const Image &image,const FunctionCode &code,const BodyRow
     const auto read=micro_op(image,code,use.rva,*use.op);
     if (!def || !read || def.gpr(id).replaced!=UINT64_MAX || !read.gpr(id).read ||
         (use.op->live_flags_after&read.flags().written) ||
-        !replaced(image,code,use.rva+use.op->ins.length,id)) return {};
+        !replaced_before_read(image,code,use.rva+use.op->ins.length,id)) return {};
     return std::string(ZydisRegisterGetString(dst.reg.value))+symbol(use.op->ins.mnemonic)+
            "="+ZydisRegisterGetString(src.reg.value)+";";
 }
@@ -117,7 +120,7 @@ static bool pair_flags(const Image &image,const FunctionCode &code,const BodyRow
 
 // A live load on the first arm of a short-circuit expression cannot
 // disappear. The existing LoadedCondition renderer can keep the exact
-// assignment inside TEST r,r. Only equality branches consume it once.
+// assignment inside a self TEST or a CMP with one exact register use.
 static bool assigned_test(const Image &image,const FunctionCode &code,const BodyRow &a,const BodyRow &b) {
     if (a.kind!=Kind::Statement || b.kind!=Kind::Condition || !a.op || !b.op ||
         a.count!=1 || b.count!=1 || a.source_rows || b.source_rows ||
@@ -146,16 +149,29 @@ static bool assigned_test(const Image &image,const FunctionCode &code,const Body
     if (test.incoming || test.non_branch_entry || test.indirect_entry || test.loop_head || test.guard_end ||
         test.names || jump.incoming || jump.indirect_entry || jump.non_branch_entry ||
         ((test.ins.attributes|load.ins.attributes|jump.ins.attributes)&exclude) ||
-        (jump.ins.mnemonic!=ZYDIS_MNEMONIC_JZ && jump.ins.mnemonic!=ZYDIS_MNEMONIC_JNZ) ||
-        test.ins.mnemonic!=ZYDIS_MNEMONIC_TEST || test.ins.operand_count_visible!=2 ||
-        !reg(test.ops[0]) || !reg(test.ops[1]) || test.ops[0].reg.value!=load.ops[0].reg.value ||
-        test.ops[1].reg.value!=load.ops[0].reg.value) return false;
-    return display::operand_preview(image,a.rva,load).empty();
+        test.ins.operand_count_visible!=2 || test.object_inputs[0] || test.object_inputs[1] ||
+        !display::operand_preview(image,a.rva,load).empty()) return false;
+    const auto equality=jump.ins.mnemonic==ZYDIS_MNEMONIC_JZ || jump.ins.mnemonic==ZYDIS_MNEMONIC_JNZ;
+    const auto &lhs=test.ops[0],&rhs=test.ops[1];
+    const auto id=load.ops[0].reg.value;
+    if (test.ins.mnemonic==ZYDIS_MNEMONIC_TEST)
+        return equality && reg(lhs) && reg(rhs) && lhs.reg.value==id && rhs.reg.value==id;
+    if (test.ins.mnemonic!=ZYDIS_MNEMONIC_CMP || !reg(lhs) ||
+        (!reg(rhs) && rhs.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+        (reg(rhs) && lhs.reg.value==rhs.reg.value) ||
+        (lhs.reg.value!=id && (!reg(rhs) || rhs.reg.value!=id)) ||
+        !display::operand_preview(image,b.rva,test).empty()) return false;
+    switch (jump.ins.mnemonic) {
+    case ZYDIS_MNEMONIC_JB: case ZYDIS_MNEMONIC_JNB: case ZYDIS_MNEMONIC_JBE:
+    case ZYDIS_MNEMONIC_JNBE: case ZYDIS_MNEMONIC_JL: case ZYDIS_MNEMONIC_JNL:
+    case ZYDIS_MNEMONIC_JLE: case ZYDIS_MNEMONIC_JNLE: return true;
+    default:return equality;
+    }
 }
 
 void ordered_expressions(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (image.legacy_text || image.project || code.overlap || code.fragment || code.windowed ||
-        !code.partial.empty() || !code.local_branches_known()) return;
+        !code.local_branches_known()) return;
     // Never mutate the compact layout or its source links. Allocate an
     // ordered view lazily only when we have a complete substitution.
     const auto &input=body.ordered_rows.empty() ? body.rows : body.ordered_rows;
@@ -196,8 +212,10 @@ void ordered_expressions(const Image &image,const FunctionCode &code,FunctionBod
     }
     if (!out.empty()) body.ordered_rows=std::move(out);
     if (!extended) return;
-    linear_expressions(image,code,body);
-    path_expressions(image,code,body);
+    if (code.partial.empty()) {
+        linear_expressions(image,code,body);
+        path_expressions(image,code,body);
+    }
     ordered_moves(image,code,body);
 }
 }

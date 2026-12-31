@@ -49,6 +49,21 @@ def make(kind=""):
 
 def check(exe, root):
     path = root / "import.dll"
+    # A repeated exact import can refer back to its RVA within this
+    # string only. A second thunk and a new page both need the name.
+    for second in (0x1020, 0x1030):
+        calls = (bytes.fromhex("48 83 ec 28") + direct(232, 0x1004, 0x1020) +
+                 direct(232, 0x1009, second) + bytes.fromhex("48 83 c4 28 c3"))
+        data, _ = program([calls] + [b"\xff\x25"+struct.pack("<i", 0x2160-ip-6) for ip in (0x1020, 0x1030)])
+        add_crt_import(data, "kernel32.dll", "GetLastError")
+        path.write_bytes(data)
+        opts = [exe, path, "--explain=entry", "--detail=full"]
+        full = subprocess.check_output(opts)
+        assert full.count(b"kernel32.dll!GetLastError") == (1 if second == 0x1020 else 2), full
+        assert full.count(b"call(image+") == 2
+        alone = subprocess.check_output([*opts, "--native-limit=1", "--native-skip=2"])
+        assert b"kernel32.dll!GetLastError" in alone
+
     for kind in ("", "returns", "copy", "other", "module", "writable", "delayed", "reused",
                  "missing", "width", "alternate", "truncation"):
         data, site, want = make(kind)

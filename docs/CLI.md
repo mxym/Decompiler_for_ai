@@ -25,7 +25,7 @@
 --switches[=ADDR]  /  switches [ADDR] [LIMIT [SKIP]]
 --search TEXT  /  search [region=REGION] TEXT
 --region=REGION
---session[=full]
+--session[=full|refs]
 next [source-map[=off|full|delta]]
 wait
 cancel
@@ -58,9 +58,13 @@ status
 
 `--budget=tokens:240` 约取 20 行。分页查询按每行 12 Token 估计，至少一行，最多 4096 行，同时给出 `--native-limit` 时取较小者。会话中的显式行数同样受预算上限约束。估算不包括 JSON 外壳、长注释和来源映射，可能超过目标。程序不会截断一条证据或拆走警告。续读使用实际返回的 `next`，保留原来的视图和预算。线性全扫 `all` 不能和预算同时使用。
 
+声明型容器证据与字段访问分列。只有调试记录的完整类型、字节数、成员路径、宽度与布局匹配时，`context:` 和 `layout:` 才显示 `container[DWARF]` 或 `container[PDB]`。支持若干具体实现的 `std::vector`、`std::basic_string`、动态 `span` 与 `string_view`、Rust `Vec` 与 `String`、切片与 `str`。用 `--detail=full` 查看名称、偏移、宽度和成员角色。声明不能证明现存对象的长度、容量或运行时内容。
+
+`layout:` 的 `[possible field_$8]` 表示同一对象路径下，至少两个不同函数对偏移 $8 有同宽的无冲突证据。只在该路径内使用短名。重复调用同一函数、来自不同参数的等宽访问和重叠访问均不能建立这种关联。完整视图显示支持它的函数数。
+
 ### 按需追踪一个值
 
-在 Windows x64 PE 和 Linux x86-64 ELF 上，`slice:back:ADDR,VALUE` 取来源，`slice:forward:ADDR,VALUE` 取可能受影响的使用点。两者沿当前函数的普通路径追踪数据和控制依赖。每行带一条指令的 RVA，`guard` 是控制条件，`via` 指明进入该块的分支方向。汇合点之后只保留仍有影响的条件。循环按静态指令归并。按页续读用 `next` 或 `--native-skip`，不与 `--from` 组合。
+在 Windows x64 PE 和 Linux x86-64 ELF 上，`slice:back:ADDR,VALUE` 取来源，`slice:forward:ADDR,VALUE` 取可能受影响的使用点。两者沿当前函数的普通路径追踪数据和控制依赖。每行带一条指令的 RVA，`guard` 是控制条件。`[@1042:T]` 表示十六进制 RVA 1042 的分支被取，`F` 表示落到下一条。`[?ret=rax]`、`[?call->rax]`、`[?ABI:gpr]` 及 `[?int arg1=rcx]` 是逐行携带的假设。简单赋值与比较默认用表达式，`--detail=full` 恢复指令、`via` 和完整前提。汇合点之后只保留仍有影响的条件。循环按静态指令归并。按页续读用 `next` 或 `--native-skip`，不与 `--from` 组合。
 
 ```sh
 dfa app.exe --explain=slice:back:entry,return --source-map=full --json
@@ -90,6 +94,10 @@ dfa app.exe '--explain=slice:back:0x1240,mem32[rsp+0x20]' --json
 `eax=[rsp+$20]` 按 EAX 的 32 位宽读取。即时数存储和位宽不明确的内存操作保留显式宽度。`flags=test(eax)` 表示对 EAX 自身执行 TEST，仍按原指令设置标志。若后续还会读标志，`if(flags=test(ecx);!ZF)` 先赋值一次再判断。`test`、`cmp` 后省略的位宽由第一个寄存器给出。`push(r15..r12)` 按所列方向逐个压栈。全文视图可以合并连续、单次使用且随即失效的整数寄存器复制，原始指令用 `--source-map=full` 或 `--asm=func:ADDR` 核对。
 
 `if((rax=[rcx]))` 会先将一次读取的结果写入 RAX，再检查它是否为零，后续语句仍可使用这个结果。`rcx,flags=add(rcx,1)` 同时保留算术结果和标志，按 RCX 的宽度运算。
+
+正文中的 `v0` 等短名记录具体写入时的值。首次赋值同时给出寄存器或栈槽，来源映射在使用处仍指向定义。若所有路径在观察前完全替换临时寄存器，可以直接沿用原值。出现部分写、单侧来源、未知副作用或栈逃逸时保留物理操作。形如 `[rbx]=rax=[rcx]` 的赋值从右向左执行，外层访问失败时内层寄存器写入仍然有效。标签可以和同地址语句同行，跳转目标不变。同一输出块内重复调用同一导入地址可只在首处标名，单查和新页重新给出名称。
+
+`lock_xadd32([rcx],eax)` 等保留单次原子读改写。返回的寄存器值是旧内存值，`flags` 对应运算后的标志，`lock_inc` 和 `lock_dec` 保留原 CF。静态链接的 MSVC RTTI 辅助函数在结构吻合时标为 `[possible]`，不据此确认调用目标的类型身份。
 
 多个独立赋值可写成 `rbx,rsi=rcx,rdx`。带括号的 `(eax,ecx)=(ecx+edx,ecx&edx)` 同时取右侧旧值，结果按各自寄存器宽度截断。线性 MBA 化简验证 32 或 64 位下所有布尔输入组合的等价性。连续等宽访问如 `[rcx+$0..$8]=rax,rdx` 含首尾两个偏移，按列出顺序执行，仍可能分别触发异常，不保证原子性。
 
@@ -751,6 +759,13 @@ Customer+4 u16 tier
 窄字符串和宽字符串分别按顺序返回互不重叠的匹配。例如在 `AAA` 中搜索 `AA`，只返回第一处。在同一会话里用 `search region=区域` 缩小范围时，引擎可直接筛选此前已查完区间的命中，也会跳过已确认无匹配的前缀。新范围的起点若切进一次匹配，会从新起点重新确认重叠匹配。搜索输入出错后，`next` 继续上一条有效查询。
 
 大文件中重复出现的整块数据，经逐字节核对后可共用同一搜索词的无命中结果。核对包含块后的相邻字节，跨块字符串也能查到。
+
+`--session=refs` 只用于 JSON v2。将响应交给 `python tools/expand_session.py` 即可逐页还原普通紧凑会话。每页独立，按任意顺序展开都无需历史状态。搜索、字节、带来源映射的页面、批量结果和错误等仍可返回原 v2 对象。
+
+- `view2` 数组表示 `coverage.status=view` 且 `unresolved` 为空的普通行。其他压缩页用 `rows2` 并保留完整 `coverage`。
+- 每项在首个 ASCII 空格处分为地址和正文。无前缀的地址是十六进制 RVA。首项始终给出完整 RVA，后续的 `+N` 表示相对前一项的十进制字节数，范围 1–999。该写法仅用于传输。
+- 若有 `dll` 数组，正文开头的 `N!` 引用其第 N 个模块，十进制、从 0 开始。若输入本来就有这种名字，整页保留原名。模块字典最多收录 16 个名字。
+- 缺省 `scope` 为空串，`next` 为空值。省略 `limited` 时，仅当存在 `next.skip` 才取真。
 
 `--session` 每行一条命令，默认紧凑输出。`--session=full` 保留独立行。每页默认 12 行，行数范围为 1 至 4096。`explain`、`branch`、`origin`、`guards` 可在跳过行数后追加起始地址，例如 `explain entry 12 0 +0x1030`。`next` 保留原目标和页长，也适用于汇编、字节和搜索。会话内用 `explain detail=full entry` 阅读完整伪代码，可用进程选项 `--detail=full` 设置默认视图。
 

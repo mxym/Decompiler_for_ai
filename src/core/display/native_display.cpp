@@ -2,6 +2,7 @@
 
 #include "../native_function.hpp"
 #include "../native_xref_decode.hpp"
+#include "../native_xref_indirect.hpp"
 #include <algorithm>
 
 namespace dfa::native::display {
@@ -52,8 +53,29 @@ std::string ascii(std::uint64_t value,unsigned bytes) {
     return out+'\'';
 }
 
+bool is_pointer_data(const Image &image,std::uint32_t at) {
+    constexpr unsigned pointer_bytes=sizeof(std::uint64_t);
+    if (image.dump || (at&(pointer_bytes-1)) ||
+        (image.is_elf() ? image.pe.machine!=62 : image.symbols || !image.pe.pe64 || image.pe.machine!=0x8664))
+        return false;
+
+    xref::FilePointers slots(image);
+    if (!slots.mapped(at)) return false;
+    if (image.is_elf() && elf_relative_pointer(image,at)) return true;
+
+    // A single file word can coincidentally spell a mapped address. Look
+    // for another independently mapped slot within the same data region.
+    const auto adjacent=[&](std::uint32_t first) {
+        return image.readonly_section(first,2*pointer_bytes)!=nullptr;
+    };
+    return (adjacent(at) && slots.mapped(at+pointer_bytes)) ||
+           (at>=pointer_bytes && adjacent(at-pointer_bytes) && slots.mapped(at-pointer_bytes));
+}
+
 std::string data_preview(const Image &image,std::uint32_t at,const ZydisDecodedOperand &operand,bool address) {
-    if (auto text=image.literal(at);!text.empty()) {
+    if (auto text=image.literal(at);!text.empty() &&
+        // Each byte of the pointer can use at most two escaped characters.
+        (text.size()>2*sizeof(std::uint64_t)+3 || !is_pointer_data(image,at))) {
         if (text.size()>short_string_bytes) {
             auto end=short_string_bytes-4;
             while (end && (static_cast<unsigned char>(text[end])&0xc0u)==0x80u) --end;

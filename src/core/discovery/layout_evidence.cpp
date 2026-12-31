@@ -1,4 +1,5 @@
 #include "layout_evidence.hpp"
+#include "container_summary.hpp"
 #include "../native_abi.hpp"
 #include "../native_abi_summary.hpp"
 #include "../display/native_display.hpp"
@@ -184,12 +185,29 @@ struct Clusters {
         }
     }
 
-    void render(NativeAnswer &answer,const NativeRequest &request) {
+    void render(NativeAnswer &answer,const NativeRequest &request,U32 entry) {
         unsigned cursor=0;
+        for (auto &item:container_summary(image,entry,request.mode==NativeMode::Decompile)) {
+            if (cursor++<request.skip) continue;
+            if (answer.lines.size()>=request.limit) {answer.limited=true;return;}
+            answer.lines.push_back(std::move(item));
+        }
         for (auto &[id,rows]:groups) {
             conflicts(rows);
             std::set<U32> owners;
-            for (const auto &r:rows) owners.insert(walks[r.walk].owner);
+            // A field name is scoped to this one rooted path. Two calls
+            // of the same body are one witness. Repeated offsets alone
+            // never link arguments, loaded objects or invocation epochs.
+            struct Witness {std::set<U32> owners; bool blocked=false;};
+            std::map<std::pair<std::int64_t,unsigned>,Witness> fields;
+            for (const auto &r:rows) {
+                const auto &a=r.field;
+                const auto owner=walks[r.walk].owner;
+                owners.insert(owner);
+                auto &w=fields[{a.source.base,a.bits}];
+                w.owners.insert(owner);
+                w.blocked|=a.conflict || r.overlap || a.stride || a.source.base<0;
+            }
             std::string path="arg"+std::to_string(id.arg);
             for (const auto &l:id.loads) path="*("+path+offset(l.offset)+")@"+at(l.site);
             for (const auto &row:rows) {
@@ -205,6 +223,13 @@ struct Clusters {
                 if (a.writes) text+=" write"+std::to_string(a.bits);
                 if (a.pointer) text+=" pointer-use";
                 if (row.overlap || a.conflict) text+=" [overlap: union candidate or partial access]";
+                const auto &w=fields.at({a.source.base,a.bits});
+                if (!w.blocked && w.owners.size()>1) {
+                    text+=" [possible field_"+display::hex_offset(a.source.base,false);
+                    if (request.mode==NativeMode::Decompile)
+                        text+=" same offset/width in "+std::to_string(w.owners.size())+" bodies on this path";
+                    text+="]";
+                }
                 if (owners.size()>1) text+=" owners="+std::to_string(owners.size());
                 text+=" in "+at(walk.owner);
                 if (!walk.sites.empty()) {
@@ -246,7 +271,7 @@ NativeAnswer layout_page(const Image &image,FlowSession &flow,const NativeReques
     Clusters clusters(image,flow,exceptions);
     clusters.collect(entry);
     for (const auto &gap:clusters.gaps) answer.scope+="; partial: "+gap;
-    clusters.render(answer,request);
+    clusters.render(answer,request,entry);
     return answer;
 }
 } // namespace dfa::native::discovery

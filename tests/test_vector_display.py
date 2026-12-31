@@ -59,6 +59,49 @@ def check(exe, root):
         ("c5f258c2", "vaddss", "xmm0={addss(xmm1,xmm2)}"),
         ("c5ea5901", "vmulss", "xmm0={mulss(xmm2,mem32[rcx])}"),
         ("c5f35901", "vmulsd", "xmm0={mulsd(xmm1,mem64[rcx])}"),
+        ("c5f0c6c21b", "vshufps", "xmm0={xmm1.wz,xmm2.yx}"),
+        ("c5f0c6c11b", "vshufps", "xmm0={xmm1.wzyx}"),
+        ("c5f0c6011b", "vshufps", "xmm0={shufps128(xmm1,mem128[rcx],27)}"),
+        ("c5f4c6c21b", "vshufps", "ymm0={shufps128(ymm1,ymm2,27)}"),
+        # The upper seven immediate bits are ignored. Extracting into the
+        # aliased XMM still reads the YMM before zeroing upper bits.
+        ("c4e37d19c8fe", "vextractf128", "xmm0={ymm1.lo128}"),
+        ("c4e37d19c0ff", "vextractf128", "xmm0={ymm0.hi128}"),
+        ("c4e37d1909ff", "vextractf128", "mem128[rcx]=ymm1.hi128"),
+        ("c4e37518c2fe", "vinsertf128", "ymm0={xmm2,ymm1.hi128}"),
+        ("c4e3751801ff", "vinsertf128", "ymm0={ymm1.lo128,mem128[rcx]}"),
+        ("c4e3f122c0fe", "vpinsrq", "xmm0={rax,xmm1.hi64}"),
+        ("c4e3f12201ff", "vpinsrq", "xmm0={xmm1.lo64,mem64[rcx]}"),
+        ("c4e1f96ec0", "vmovq", "xmm0={rax,0}"),
+        ("c4e1f97ec8", "vmovq", "rax=xmm1.lo64"),
+        ("c5fa7ec1", "vmovq", "xmm0={xmm1.lo64,0}"),
+        ("c5fa7e01", "vmovq", "xmm0={mem64[rcx],0}"),
+        ("c5f9d609", "vmovq", "mem64[rcx]=xmm1.lo64"),
+        ("c5f96ec0", "vmovd", "xmm0={eax,0,0,0}"),
+        ("c5f97ec8", "vmovd", "eax=xmm1.lo32"),
+        ("c5f96e01", "vmovd", "xmm0={mem32[rcx],0,0,0}"),
+        ("c5f97e09", "vmovd", "mem32[rcx]=xmm1.lo32"),
+        ("c4e1f32ac0", "vcvtsi2sd", "xmm0={f64_mxcsr(i64(rax)),xmm1.hi64}"),
+        ("c5f32ac0", "vcvtsi2sd", "xmm0={f64_mxcsr(i32(eax)),xmm1.hi64}"),
+        ("c4e1f32a01", "vcvtsi2sd", "xmm0={f64_mxcsr(i64(mem64[rcx])),xmm1.hi64}"),
+        ("c5f32a01", "vcvtsi2sd", "xmm0={f64_mxcsr(i32(mem32[rcx])),xmm1.hi64}"),
+        ("660fd4c1", "paddq", "xmm0=add_wrap64(xmm0,xmm1)"),
+        ("c5f5d401", "vpaddq", "ymm0={add_wrap64(ymm1,mem256[rcx])}"),
+        ("c4e27516c2", "vpermps", "ymm0={perm32x8(ymm2,ymm1)}"),
+        ("c4e2751601", "vpermps", "ymm0={perm32x8(mem256[rcx],ymm1)}"),
+        ("c4e3710cc2f3", "vblendps", "xmm0={blend32(xmm1,xmm2,3)}"),
+        ("c4e3750c01a5", "vblendps", "ymm0={blend32(ymm1,mem256[rcx],165)}"),
+        ("c5f015c2", "vunpckhps", "xmm0={ziphi32(xmm1,xmm2)}"),
+        ("c5f41401", "vunpcklps", "ymm0={ziplo32(ymm1,mem256[rcx])}"),
+        ("c4e37904c11b", "vpermilps", "xmm0={xmm1.wzyx}"),
+        ("c4e37d04011b", "vpermilps", "ymm0={shufd(mem256[rcx],27)}"),
+        ("c4e37905c1fd", "vpermilpd", "xmm0={shufq(xmm1,1)}"),
+        ("c4e37d0501fe", "vpermilpd", "ymm0={shufq(mem256[rcx],14)}"),
+        ("c5fa16c1", "vmovshdup", "xmm0={xmm1.yyww}"),
+        ("c5fe1601", "vmovshdup", "ymm0={dup_odd32(mem256[rcx])}"),
+        ("f20f70c11b", "pshuflw", "xmm0=shuflo16(xmm1,27)"),
+        ("c5ff70011b", "vpshuflw", "ymm0={shuflo16(mem256[rcx],27)}"),
+        ("c5f4c20181", "vcmpps", "ymm0={cmp_ps_mxcsr(ymm1,mem256[rcx],LT_OS)}"),
         # EVEX mask A/B merge and zeroing, MMX, segment override and
         # unsupported memory-alignment forms retain their own mnemonics.
         ("62f174c958c2", "vaddps", None),
@@ -67,11 +110,40 @@ def check(exe, root):
         ("660f70011b", "pshufd", None),
         ("660fdb01", "pand", None),
         ("64c5f81001", "vmovups", None),
-        ("c5f0c6c21b", "vshufps", None),
+        ("62f17489c6c21b", "vshufps", None),
+        ("64c4e37d190901", "vextractf128", None),
+        ("64c4e375180101", "vinsertf128", None),
+        ("62e3f50822c001", "vpinsrq", None),
+        ("62e1fd086ec0", "vmovq", None),
+        ("62e17d086ec0", "vmovd", None),
+        # EVEX embedded rounding changes the conversion and suppresses exceptions.
+        ("62f1f7782ac0", "vcvtsi2sd", None),
+        ("0fd4c1", "paddq", None),
+        ("660fd401", "paddq", None),
+        ("62f1f509d4c2", "vpaddq", None),
+        ("62f2752916c2", "vpermps", None),
+        ("64c4e3710c0103", "vblendps", None),
+        ("62f1740914c2", "vunpcklps", None),
+        ("62f174a915c2", "vunpckhps", None),
+        ("c4e2710cc2", "vpermilps", None),
+        ("62f3fd0905c101", "vpermilpd", None),
+        ("62f17e2916c1", "vmovshdup", None),
+        ("f20f70011b", "pshuflw", None),
+        ("62f1742ac2ca11", "vcmpps", None),
     ]
     for mask in range(256):
         lanes = "".join("xyzw"[mask >> (2 * lane) & 3] for lane in range(4))
         cases.append((f"660f70c1{mask:02x}", "pshufd", "xmm0=xmm1." + lanes))
+    # A compare with quiet NaNs can still signal when the predicate ends in
+    # S. Keep both ordered/unordered variants and every low-five-bit value.
+    predicates = (
+        "EQ_OQ LT_OS LE_OS UNORD_Q NEQ_UQ NLT_US NLE_US ORD_Q "
+        "EQ_UQ NGE_US NGT_US FALSE_OQ NEQ_OQ GE_OS GT_OS TRUE_UQ "
+        "EQ_OS LT_OQ LE_OQ UNORD_S NEQ_US NLT_UQ NLE_UQ ORD_S "
+        "EQ_US NGE_UQ NGT_UQ FALSE_OS NEQ_OS GE_OQ GT_OQ TRUE_US"
+    ).split()
+    for mask, predicate in enumerate(predicates, 224):
+        cases.append((f"c5f0c2c2{mask:02x}", "vcmpps", f"xmm0={{cmp_ps_mxcsr(xmm1,xmm2,{predicate})}}"))
     binary, entries = program([bytes.fromhex(guarded(encoded)) for encoded, _, _ in cases])
     path = root / "vectors.exe"
     path.write_bytes(binary)
